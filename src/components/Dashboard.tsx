@@ -1,9 +1,9 @@
 import React, { useState, useRef, useCallback, useMemo, useEffect } from 'react';
-import { UploadCloud, FileSpreadsheet, AlertCircle, Search, Package, CheckCircle, TrendingUp, AlertTriangle, Loader2, Printer, BarChart2, Table } from 'lucide-react';
+import { UploadCloud, FileSpreadsheet, AlertCircle, Search, Package, CheckCircle, TrendingUp, AlertTriangle, Loader2, Printer, BarChart2, Table, RefreshCw } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { db } from '../firebase';
-import { doc, getDoc, setDoc, onSnapshot, collection, getDocs, writeBatch, getDocFromServer, runTransaction } from 'firebase/firestore';
+import { doc, getDoc, setDoc, onSnapshot, getDocFromServer, serverTimestamp } from 'firebase/firestore';
 import { KPIView } from './KPIView';
 import { SewOutReportModal } from './SewOutReportModal';
 import { PrintOrientationModal } from './PrintOrientationModal';
@@ -28,7 +28,7 @@ interface FirestoreErrorInfo {
   }
 }
 
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -583,16 +583,121 @@ function getRowProductionLine(
   res = formatLine(linesMap[rawStable]);
   if (res) return res;
 
+  if (item.productionLine && item.productionLine.trim() !== '') {
+    return { text: item.productionLine.trim(), updatedAt: null };
+  }
+
   return { text: '', updatedAt: null };
 }
 
+function isFirestoreQuotaError(msg: string): boolean {
+  return /quota exceeded|resource-exhausted|free daily read units/i.test(msg);
+}
+
+async function compressOrdersToBase64(orders: ProductionOrder[]): Promise<string | null> {
+  if (typeof CompressionStream === 'undefined') return null;
+  try {
+    const tuples = orders.map(item => [
+      item.id || '', item.legacyId || '', item.buyer || '', item.groupTechClass || '', item.buyerDivisionName || '',
+      item.styleNo || '', item.custStyleNo || '', item.vpoNo || '', item.shipmentMode || '', item.colorCode || '',
+      item.colorName || '', item.destination || '', item.packMethod || '', item.scheduleNo || '', item.planDelDate || '',
+      item.ped || '', item.weekNo || '', Number(item.coQty) || 0, Number(item.cumSewInQty) || 0, Number(item.cumSewOutQty) || 0,
+      Number(item.cumSewOutRejQty) || 0, Number(item.cumCTNQty) || 0, item.statusText || '', Number(item.deliveredQty) || 0,
+      item.productionLine || '', item.remark || ''
+    ]);
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(tuples));
+    const stream = new Blob([jsonBytes]).stream().pipeThrough(new CompressionStream('gzip'));
+    const compressedBuf = await new Response(stream).arrayBuffer();
+    const bytes = new Uint8Array(compressedBuf);
+    let binary = '';
+    const CHUNK = 0x4000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(binary);
+  } catch (e) {
+    console.warn('Gzip compression fallback:', e);
+    return null;
+  }
+}
+
+async function decompressOrdersFromBase64(base64: string): Promise<ProductionOrder[]> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('Browser does not support DecompressionStream');
+  }
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const decompressedText = await new Response(stream).text();
+  const parsed = JSON.parse(decompressedText);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.map((row: any) => {
+    if (!Array.isArray(row)) return row as ProductionOrder;
+    return {
+      id: String(row[0] ?? ''),
+      legacyId: String(row[1] ?? ''),
+      buyer: String(row[2] ?? ''),
+      groupTechClass: String(row[3] ?? ''),
+      buyerDivisionName: String(row[4] ?? ''),
+      styleNo: String(row[5] ?? ''),
+      custStyleNo: String(row[6] ?? ''),
+      vpoNo: String(row[7] ?? ''),
+      shipmentMode: String(row[8] ?? ''),
+      colorCode: String(row[9] ?? ''),
+      colorName: String(row[10] ?? ''),
+      destination: String(row[11] ?? ''),
+      packMethod: String(row[12] ?? ''),
+      scheduleNo: String(row[13] ?? ''),
+      planDelDate: String(row[14] ?? ''),
+      ped: String(row[15] ?? ''),
+      weekNo: String(row[16] ?? ''),
+      coQty: Number(row[17]) || 0,
+      cumSewInQty: Number(row[18]) || 0,
+      cumSewOutQty: Number(row[19]) || 0,
+      cumSewOutRejQty: Number(row[20]) || 0,
+      cumCTNQty: Number(row[21]) || 0,
+      statusText: String(row[22] ?? ''),
+      deliveredQty: Number(row[23]) || 0,
+      productionLine: String(row[24] ?? ''),
+      remark: String(row[25] ?? ''),
+    };
+  });
+}
+
 export function Dashboard() {
-  const [data, setData] = useState<ProductionOrder[] | null>(null);
+  const [data, setData] = useState<ProductionOrder[] | null>(() => {
+    try {
+      const dataKeys = ['production_dashboard_data', 'production_data', 'dashboard_data', 'orders_data', 'excel_data'];
+      for (const k of dataKeys) {
+        const val = localStorage.getItem(k);
+        if (val) {
+          const parsed = JSON.parse(val);
+          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        }
+      }
+    } catch (e) {}
+    return null;
+  });
   const [isDragging, setIsDragging] = useState(false);
   const [loadingState, setLoadingState] = useState<'idle' | 'reading' | 'parsing' | 'uploading'>('idle');
   const [uploadProgress, setUploadProgress] = useState({ current: 0, total: 0 });
-  const [remarks, setRemarks] = useState<Record<string, { text: string, updatedAt: number | null }>>({});
-  const [productionLines, setProductionLines] = useState<Record<string, { text: string, updatedAt: number | null }>>({});
+  const [remarks, setRemarks] = useState<Record<string, { text: string, updatedAt: number | null }>>(() => {
+    try {
+      const val = localStorage.getItem('production_dashboard_remarks');
+      if (val) return JSON.parse(val);
+    } catch (e) {}
+    return {};
+  });
+  const [productionLines, setProductionLines] = useState<Record<string, { text: string, updatedAt: number | null }>>(() => {
+    try {
+      const val = localStorage.getItem('production_dashboard_production_lines');
+      if (val) return JSON.parse(val);
+    } catch (e) {}
+    return {};
+  });
   
   // Pre-calculate normalized remarks map for fast fuzzy matching
   const normalizedRemarksMap = useMemo(() => {
@@ -617,9 +722,30 @@ export function Dashboard() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
-  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<number | null>(() => {
+    try {
+      const val = localStorage.getItem('production_dashboard_last_updated');
+      if (val) return Number(val);
+    } catch (e) {}
+    return null;
+  });
   const [viewMode, setViewMode] = useState<'table' | 'kpi'>('table');
-  const lastUpdatedRef = useRef<number | null>(null);
+  const lastUpdatedRef = useRef<number>(lastUpdated || 0);
+  const dataRef = useRef<ProductionOrder[] | null>(data);
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
+  const appliedCloudUploadIdRef = useRef<string | null>((() => {
+    try {
+      if (data && data.length > 0) {
+        return localStorage.getItem('production_dashboard_upload_id');
+      }
+    } catch (e) {}
+    return null;
+  })());
+  const [syncStatus, setSyncStatus] = useState<'connecting' | 'synced' | 'syncing' | 'error'>('connecting');
+  const [listenerNonce, setListenerNonce] = useState(0);
+  const retryAttemptRef = useRef(0);
 
   // Filters State
   const [searchTerm, setSearchTerm] = useState('');
@@ -642,196 +768,338 @@ export function Dashboard() {
   const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
   const [isRecovering, setIsRecovering] = useState(false);
 
-  // 1. Initial validation & setup
+  const saveLocalDashboardCache = useCallback((orders: ProductionOrder[], timestamp: number, uploadId?: string | null) => {
+    try {
+      ['production_data', 'dashboard_data', 'orders_data', 'excel_data'].forEach(k => {
+        try { localStorage.removeItem(k); } catch {}
+      });
+      localStorage.setItem('production_dashboard_data', JSON.stringify(orders));
+      localStorage.setItem('production_dashboard_last_updated', String(timestamp));
+      if (uploadId) {
+        localStorage.setItem('production_dashboard_upload_id', uploadId);
+      }
+    } catch (e) {
+      console.warn('Local cache save warning:', e);
+    }
+  }, []);
+
+  const updateDashboardData = useCallback((
+    newOrders: ProductionOrder[],
+    timestamp: number,
+    source: 'firestore_v3' | 'upload' | 'manual_sync' | 'server_api' | 'sse_init' | 'sse_dashboard',
+    uploadId?: string | null
+  ) => {
+    if (!newOrders || !Array.isArray(newOrders) || newOrders.length === 0) return;
+
+    const isAuthoritative = source === 'firestore_v3' || source === 'upload' || source === 'manual_sync';
+    const isLiveSsePush = source === 'sse_dashboard' && Boolean(uploadId) && uploadId !== appliedCloudUploadIdRef.current;
+    const hasNoData = !dataRef.current || dataRef.current.length === 0;
+    const isNewerTimestamp = timestamp > lastUpdatedRef.current;
+
+    if (isAuthoritative || isLiveSsePush || hasNoData || (isNewerTimestamp && (!uploadId || uploadId !== appliedCloudUploadIdRef.current))) {
+      lastUpdatedRef.current = timestamp;
+      if (uploadId) {
+        appliedCloudUploadIdRef.current = uploadId;
+      }
+      dataRef.current = newOrders;
+      setLastUpdated(timestamp);
+      setData(newOrders);
+      saveLocalDashboardCache(newOrders, timestamp, uploadId);
+    }
+  }, [saveLocalDashboardCache]);
+
+  const applyDashboardSnapshot = useCallback(async (mainData: any, forceServerParts = false) => {
+    if (!mainData) return;
+
+    const cloudUploadId = String(mainData.uploadId || mainData.lastUpdated || '');
+    const expectedTotal = typeof mainData.totalCount === 'number' ? mainData.totalCount : null;
+
+    if (
+      !forceServerParts &&
+      dataRef.current &&
+      dataRef.current.length > 0 &&
+      cloudUploadId &&
+      appliedCloudUploadIdRef.current === cloudUploadId &&
+      (expectedTotal === null || dataRef.current.length === expectedTotal)
+    ) {
+      if (mainData.lastUpdated && mainData.lastUpdated !== lastUpdatedRef.current) {
+        lastUpdatedRef.current = mainData.lastUpdated;
+        setLastUpdated(mainData.lastUpdated);
+      }
+      setSyncStatus('synced');
+      setError(null);
+      return;
+    }
+
+    let allOrders: ProductionOrder[] = [];
+
+    if (typeof mainData.compressedGzip === 'string' && mainData.compressedGzip.length > 0) {
+      allOrders = await decompressOrdersFromBase64(mainData.compressedGzip);
+    } else {
+      allOrders = Array.isArray(mainData.orders) ? [...mainData.orders] : [];
+      const chunkCount = mainData.chunkCount || 1;
+
+      if (chunkCount > 1) {
+        setSyncStatus('syncing');
+        const fetchPart = async (index: number, attempt = 0): Promise<ProductionOrder[]> => {
+          const partRef = doc(db, 'dashboard_v3', `part_${index}`);
+          let partSnap;
+          try {
+            partSnap = (forceServerParts || attempt > 0)
+              ? await getDocFromServer(partRef)
+              : await getDoc(partRef);
+          } catch {
+            partSnap = await getDoc(partRef);
+          }
+
+          if (!partSnap.exists()) {
+            if (attempt < 2) {
+              await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
+              return fetchPart(index, attempt + 1);
+            }
+            throw new Error(`Missing orderbook chunk part_${index}`);
+          }
+
+          const partData = partSnap.data();
+          if (mainData.uploadId && partData?.uploadId && partData.uploadId !== mainData.uploadId && attempt < 2) {
+            await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
+            return fetchPart(index, attempt + 1);
+          }
+
+          return Array.isArray(partData?.orders) ? partData.orders : [];
+        };
+
+        const partIndices = Array.from({ length: chunkCount - 1 }, (_, idx) => idx + 1);
+        const partResults = await Promise.all(partIndices.map(i => fetchPart(i)));
+        for (const chunkOrders of partResults) {
+          allOrders = allOrders.concat(chunkOrders);
+        }
+      }
+    }
+
+    if (allOrders.length > 0) {
+      const ts = mainData.lastUpdated || Date.now();
+      updateDashboardData(
+        allOrders,
+        ts,
+        forceServerParts ? 'manual_sync' : 'firestore_v3',
+        cloudUploadId || String(ts)
+      );
+      setSyncStatus('synced');
+      setError(null);
+    }
+  }, [updateDashboardData]);
+
+  // Targeted single-doc fallback loader ONLY if dashboard_v3/main does not exist (never queries collection(db, 'dashboardData'))
+  const loadLegacyTargetedFallback = useCallback(async (): Promise<boolean> => {
+    try {
+      const metaSnap = await getDoc(doc(db, 'dashboardData', 'meta'));
+      if (metaSnap.exists()) {
+        const meta = metaSnap.data() as any;
+        if (Array.isArray(meta?.orders) && meta.orders.length > 0) {
+          updateDashboardData(meta.orders, meta.lastUpdated || Date.now(), 'firestore_v3', String(meta.uploadId || meta.lastUpdated || 'legacy_meta'));
+          return true;
+        }
+        const chunkCount = Number(meta?.chunkCount) || 0;
+        if (chunkCount > 0 && chunkCount <= 25) {
+          const chunkIndices = Array.from({ length: chunkCount }, (_, i) => i);
+          const chunkSnaps = await Promise.all(chunkIndices.map(i => getDoc(doc(db, 'dashboardData', `chunk_${i}`))));
+          const orders = chunkSnaps.flatMap(s => (s.exists() && Array.isArray(s.data()?.orders) ? s.data()!.orders : []));
+          if (orders.length > 0) {
+            updateDashboardData(orders, meta.lastUpdated || Date.now(), 'firestore_v3', String(meta.uploadId || meta.lastUpdated || 'legacy_chunks'));
+            return true;
+          }
+        }
+      }
+
+      const mainSnap = await getDoc(doc(db, 'dashboardData', 'main'));
+      if (mainSnap.exists()) {
+        const main = mainSnap.data() as any;
+        if (Array.isArray(main?.orders) && main.orders.length > 0) {
+          updateDashboardData(main.orders, main.lastUpdated || Date.now(), 'firestore_v3', String(main.uploadId || main.lastUpdated || 'legacy_main'));
+          return true;
+        }
+      }
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      if (isFirestoreQuotaError(msg)) {
+        setSyncStatus('error');
+        setError('Firestore free tier daily quota exceeded. It will reset in 24 hours.');
+      }
+    }
+    return false;
+  }, [updateDashboardData]);
+
+  const handleManualCloudSync = useCallback(async () => {
+    setSyncStatus('syncing');
+    setError(null);
+    try {
+      const mainSnap = await getDocFromServer(doc(db, 'dashboard_v3', 'main'));
+      if (mainSnap.exists()) {
+        await applyDashboardSnapshot(mainSnap.data(), true);
+      } else {
+        await loadLegacyTargetedFallback();
+        setSyncStatus('synced');
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Unable to reach cloud sync server';
+      setSyncStatus('error');
+      setError(isFirestoreQuotaError(msg) ? 'Firestore free daily read quota exceeded. It resets in 24 hours.' : `Cloud sync error: ${msg}`);
+    }
+  }, [applyDashboardSnapshot, loadLegacyTargetedFallback]);
+
+  // 1. Initial connection validation & online reconnect listener
   useEffect(() => {
     async function testConnection() {
       try {
-        await getDocFromServer(doc(db, 'dashboardData', 'main'));
-      } catch (error) {
-        if (error instanceof Error && error.message.includes('Quota exceeded')) {
-          setError("Firestore free tier quota exceeded. It will reset in 24 hours.");
+        await getDocFromServer(doc(db, 'test', 'connection'));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('the client is offline')) {
+          console.error('Please check your Firebase configuration.');
+        } else if (isFirestoreQuotaError(msg)) {
+          setSyncStatus('error');
+          setError('Firestore free tier daily quota exceeded. It will reset in 24 hours.');
         }
       }
     }
     testConnection();
+
+    const handleOnline = () => {
+      retryAttemptRef.current = 0;
+      setListenerNonce(n => n + 1);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
   }, []);
 
-  // 2. Real-time Sync from Firestore
+  // 2. Real-time Sync from Firestore (Single-Doc listeners — avoids 128 MiB collection scans & minimizes quota reads)
   useEffect(() => {
     let isMounted = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    setSyncStatus('connecting');
 
-    // Listen to the entire dashboardData collection for chunked data
-    const unsubDashboard = onSnapshot(collection(db, 'dashboardData'), (snap) => {
+    // A. Single-document listener for dashboard_v3/main
+    const unsubDashboard = onSnapshot(doc(db, 'dashboard_v3', 'main'), async (snap) => {
       if (!isMounted) return;
-      
-      const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      const meta = docs.find(d => d.id === 'meta') as any;
-      const main = docs.find(d => d.id === 'main') as any;
-      
-      if (main && main.orders && Array.isArray(main.orders)) {
-        // Legacy support: data still in 'main'
-        setData(main.orders);
-        setLastUpdated(main.lastUpdated || null);
-      } else if (meta && meta.orders && Array.isArray(meta.orders)) {
-        // Support for non-chunked meta doc
-        setData(meta.orders);
-        setLastUpdated(meta.lastUpdated || null);
-      } else if (meta && meta.chunkCount !== undefined) {
-        // Chunked data support
-        const chunks = docs.filter(d => d.id.startsWith('chunk_')).sort((a, b) => {
-          const idxA = parseInt(a.id.split('_')[1]);
-          const idxB = parseInt(b.id.split('_')[1]);
-          return idxA - idxB;
-        });
+      retryAttemptRef.current = 0;
+      if (!snap.exists()) {
+        await loadLegacyTargetedFallback();
+        if (isMounted) setSyncStatus('synced');
+        return;
+      }
+      if (snap.metadata.hasPendingWrites) return;
 
-        if (chunks.length >= meta.chunkCount && meta.chunkCount > 0) {
-          const allOrders = chunks.flatMap((c: any) => c.orders || []);
-          // Only update if we have meaningful data
-          if (allOrders.length > 0) {
-            setData(allOrders);
-            setLastUpdated(meta.lastUpdated || null);
-            try {
-              localStorage.setItem('production_dashboard_data', JSON.stringify(allOrders));
-            } catch (e) {}
-          }
-        }
+      const mainData = snap.data();
+      if (!mainData) return;
+
+      try {
+        await applyDashboardSnapshot(mainData, false);
+      } catch (err: any) {
+        if (!isMounted) return;
+        const msg = err?.message || String(err);
+        console.warn('Dashboard V3 load error:', msg);
+        setSyncStatus('error');
+        setError(isFirestoreQuotaError(msg) ? 'Firestore free daily read quota exceeded. Resets in 24h.' : `Sync Error: ${msg}`);
       }
     }, (err) => {
-      console.error('Dashboard sync error:', err);
-      if (err.message.includes('Quota exceeded')) {
-        setError("Firestore quota exceeded. Data may not sync in real-time.");
+      if (!isMounted) return;
+      const msg = err?.message || String(err);
+      console.error('Dashboard sync error:', msg);
+      setSyncStatus('error');
+      if (isFirestoreQuotaError(msg)) {
+        setError('Firestore free tier daily quota exceeded. Data may not sync in real-time until reset.');
+      } else if (msg.toLowerCase().includes('permission')) {
+        handleFirestoreError(err, OperationType.GET, 'dashboard_v3/main');
       } else {
-        setError(`Sync Error: ${err.message}`);
+        setError(`Sync Error: ${msg}`);
+        const delayMs = Math.min(300000, 30000 * Math.pow(2, retryAttemptRef.current));
+        retryAttemptRef.current += 1;
+        retryTimer = setTimeout(() => {
+          if (isMounted && !document.hidden) {
+            setListenerNonce(n => n + 1);
+          }
+        }, delayMs);
       }
     });
 
-    // Optimized Remarks Sync
+    // B. Optimized Single-Doc Remarks Sync (remarks_v2/all)
     const unsubRemarks = onSnapshot(doc(db, 'remarks_v2', 'all'), (snap) => {
       if (snap.exists() && isMounted) {
         const newRemarks = snap.data() as Record<string, { text: string, updatedAt: number | null }>;
         setRemarks(prev => {
           const merged = { ...prev };
-          Object.entries(newRemarks).forEach(([id, data]) => {
-            // Only update if the new remark is non-empty, OR if we don't have it yet
-            if (data.text && data.text.trim() !== '') {
-              merged[id] = data;
-            } else if (!merged[id]) {
-              merged[id] = data;
+          let changed = false;
+          Object.entries(newRemarks).forEach(([id, item]) => {
+            if (item && typeof item === 'object') {
+              const prevUpdated = merged[id]?.updatedAt || 0;
+              const newUpdated = item.updatedAt || 0;
+              if (!merged[id] || newUpdated >= prevUpdated) {
+                if (merged[id]?.text !== item.text || merged[id]?.updatedAt !== item.updatedAt) {
+                  merged[id] = item;
+                  changed = true;
+                }
+              }
             }
           });
-          try {
-            localStorage.setItem('production_dashboard_remarks', JSON.stringify(merged));
-          } catch (e) {}
-          return merged;
+          if (changed) {
+            try {
+              localStorage.setItem('production_dashboard_remarks', JSON.stringify(merged));
+            } catch (e) {}
+            return merged;
+          }
+          return prev;
         });
       }
     }, (err) => {
       console.warn('Remarks sync error:', err);
     });
 
-    // Optimized Production Lines Sync
+    // C. Optimized Single-Doc Production Lines Sync (production_lines_v2/all)
     const unsubProductionLines = onSnapshot(doc(db, 'production_lines_v2', 'all'), (snap) => {
       if (snap.exists() && isMounted) {
         const newLines = snap.data() as Record<string, { text: string, updatedAt: number | null }>;
         setProductionLines(prev => {
           const merged = { ...prev };
-          Object.entries(newLines).forEach(([id, data]) => {
-            if (data.text && data.text.trim() !== '') {
-              merged[id] = data;
-            } else if (!merged[id]) {
-              merged[id] = data;
+          let changed = false;
+          Object.entries(newLines).forEach(([id, item]) => {
+            if (item && typeof item === 'object') {
+              const prevUpdated = merged[id]?.updatedAt || 0;
+              const newUpdated = item.updatedAt || 0;
+              if (!merged[id] || newUpdated >= prevUpdated) {
+                if (merged[id]?.text !== item.text || merged[id]?.updatedAt !== item.updatedAt) {
+                  merged[id] = item;
+                  changed = true;
+                }
+              }
             }
           });
-          try {
-            localStorage.setItem('production_dashboard_production_lines', JSON.stringify(merged));
-          } catch (e) {}
-          return merged;
+          if (changed) {
+            try {
+              localStorage.setItem('production_dashboard_production_lines', JSON.stringify(merged));
+            } catch (e) {}
+            return merged;
+          }
+          return prev;
         });
       }
     }, (err) => {
       console.warn('Production lines sync error:', err);
     });
 
-    // Recovery logic: Fetch from legacy 'remarks' collection if remarks are missing
-    const recoverLegacyRemarks = async () => {
-      try {
-        // Check if we've already done migration this session to avoid redundant heavy calls
-        const alreadyMigrated = sessionStorage.getItem('migration_done');
-        if (alreadyMigrated) return;
-
-        const legacySnap = await getDocs(collection(db, 'remarks'));
-        if (!legacySnap.empty && isMounted) {
-          console.log(`[Migration] Found ${legacySnap.size} legacy remarks. Checking for recovery...`);
-          const legacyData: Record<string, { text: string; updatedAt: number | null }> = {};
-          legacySnap.forEach(doc => {
-            const d = doc.data();
-            if (d.text && d.text.trim() !== '') {
-              legacyData[doc.id] = { text: d.text.trim(), updatedAt: d.updatedAt || null };
-            }
-          });
-          
-          if (Object.keys(legacyData).length > 0) {
-            setRemarks(prev => {
-              const merged = { ...prev };
-              let restoredCount = 0;
-              Object.entries(legacyData).forEach(([id, data]) => {
-                if (!merged[id] || !merged[id].text || merged[id].text.trim() === '') {
-                  merged[id] = data;
-                  restoredCount++;
-                }
-              });
-              if (restoredCount > 0) {
-                console.log(`[Migration] Restored ${restoredCount} remarks from legacy collection.`);
-              }
-              return merged;
-            });
-
-            // Migration to remarks_v2/all (optimized single doc)
-            const remarksRef = doc(db, 'remarks_v2', 'all');
-            const currentSnap = await getDoc(remarksRef);
-            const currentData = currentSnap.exists() ? currentSnap.data() as Record<string, any> : {};
-            
-            const toUpdate: Record<string, any> = {};
-            let hasNew = false;
-            Object.entries(legacyData).forEach(([id, data]) => {
-              if (!currentData[id] || !currentData[id].text || currentData[id].text.trim() === '') {
-                toUpdate[id] = data;
-                hasNew = true;
-              }
-            });
-
-            if (hasNew) {
-              // Batch the update if it's too large for a single doc (Firestore doc limit is 1MB)
-              // 300 remarks is fine, but 5000 might not be.
-              const keys = Object.keys(toUpdate);
-              for (let i = 0; i < keys.length; i += 200) {
-                const chunk: Record<string, any> = {};
-                keys.slice(i, i + 200).forEach(k => chunk[k] = toUpdate[k]);
-                await setDoc(remarksRef, chunk, { merge: true });
-              }
-            }
-            sessionStorage.setItem('migration_done', 'true');
-          }
-        }
-      } catch (err) {
-        console.warn('Legacy remarks recovery failed:', err);
-      }
-    };
-    recoverLegacyRemarks();
-
     return () => {
       isMounted = false;
+      if (retryTimer) clearTimeout(retryTimer);
       unsubDashboard();
       unsubRemarks();
       unsubProductionLines();
     };
-  }, []);
+  }, [applyDashboardSnapshot, loadLegacyTargetedFallback, listenerNonce]);
 
   // 3. Multi-PC Real-Time Sync & Server Backup Integration (SSE + /api/remarks + /api/dashboard)
   useEffect(() => {
     let isMounted = true;
 
-    // Load remarks immediately from server backup (contains all 968+ remarks across weeks 41-48)
     fetch('/api/remarks')
       .then(res => safeJson(res))
       .then((serverRemarks: Record<string, { text: string; updatedAt: number | null }> | null) => {
@@ -844,19 +1112,10 @@ export function Dashboard() {
             } catch (e) {}
             return merged;
           });
-
-          // Ensure Firestore remarks_v2/all is also primed with any missing remarks
-          const remarksRef = doc(db, 'remarks_v2', 'all');
-          getDoc(remarksRef).then(snap => {
-            if (!snap.exists() || Object.keys(snap.data() || {}).length < Object.keys(serverRemarks).length) {
-              setDoc(remarksRef, serverRemarks, { merge: true }).catch(() => {});
-            }
-          }).catch(() => {});
         }
       })
       .catch(() => {});
 
-    // Load production lines immediately from server backup
     fetch('/api/production-lines')
       .then(res => safeJson(res))
       .then((serverLines: Record<string, { text: string; updatedAt: number | null }> | null) => {
@@ -869,32 +1128,20 @@ export function Dashboard() {
             } catch (e) {}
             return merged;
           });
-
-          const linesRef = doc(db, 'production_lines_v2', 'all');
-          getDoc(linesRef).then(snap => {
-            if (!snap.exists() || Object.keys(snap.data() || {}).length < Object.keys(serverLines).length) {
-              setDoc(linesRef, serverLines, { merge: true }).catch(() => {});
-            }
-          }).catch(() => {});
         }
       })
       .catch(() => {});
 
-    // Load dashboard order items if client has not received them yet
     fetch('/api/dashboard')
       .then(res => safeJson(res))
       .then(serverDashboard => {
         if (!isMounted || !serverDashboard?.data || !Array.isArray(serverDashboard.data)) return;
-        if (serverDashboard.data.length > 0) {
-          setData(prev => (prev && prev.length > 0 ? prev : serverDashboard.data));
-          if (serverDashboard.lastUpdated) {
-            setLastUpdated(prev => prev || serverDashboard.lastUpdated);
-          }
+        if (serverDashboard.data.length > 0 && serverDashboard.lastUpdated) {
+          updateDashboardData(serverDashboard.data, serverDashboard.lastUpdated, 'server_api', serverDashboard.uploadId);
         }
       })
       .catch(() => {});
 
-    // Connect to Server-Sent Events (SSE) for instant cross-device updates
     let eventSource: EventSource | null = null;
     try {
       eventSource = new EventSource('/api/realtime');
@@ -909,8 +1156,8 @@ export function Dashboard() {
             if (payload.productionLines && typeof payload.productionLines === 'object') {
               setProductionLines(prev => ({ ...payload.productionLines, ...prev }));
             }
-            if (payload.dashboard?.data && Array.isArray(payload.dashboard.data)) {
-              setData(prev => (prev && prev.length > 0 ? prev : payload.dashboard.data));
+            if (payload.dashboard?.data && Array.isArray(payload.dashboard.data) && payload.dashboard.data.length > 0 && payload.dashboard.lastUpdated) {
+              updateDashboardData(payload.dashboard.data, payload.dashboard.lastUpdated, 'sse_init', payload.dashboard.uploadId);
             }
           } else if (payload.type === 'remark' && payload.id) {
             setRemarks(prev => {
@@ -944,82 +1191,23 @@ export function Dashboard() {
               } catch (e) {}
               return merged;
             });
-          } else if (payload.type === 'dashboard' && payload.data) {
-            setData(payload.data);
-            if (payload.lastUpdated) setLastUpdated(payload.lastUpdated);
+          } else if (payload.type === 'dashboard' && payload.data && Array.isArray(payload.data) && payload.lastUpdated) {
+            updateDashboardData(payload.data, payload.lastUpdated, 'sse_dashboard', payload.uploadId);
           }
         } catch (e) {}
       };
-    } catch (e) {}
-
-    // Auto-recover from localStorage (offline fallback)
-    try {
-      const dataKeys = ['production_dashboard_data', 'production_data', 'dashboard_data', 'orders_data', 'excel_data'];
-      const remarkKeys = ['production_dashboard_remarks', 'remarks', 'app_remarks'];
-      const lineKeys = ['production_dashboard_production_lines', 'production_lines', 'app_production_lines'];
-
-      let recoveredData: ProductionOrder[] | null = null;
-      for (const k of dataKeys) {
-        const val = localStorage.getItem(k);
-        if (val) {
-          try {
-            const p = JSON.parse(val);
-            if (Array.isArray(p) && p.length > 0) {
-              recoveredData = p;
-              break;
-            }
-          } catch (e) {}
-        }
-      }
-
-      let recoveredRemarks: Record<string, { text: string; updatedAt: number | null }> = {};
-      for (const k of remarkKeys) {
-        const val = localStorage.getItem(k);
-        if (val) {
-          try {
-            const p = JSON.parse(val);
-            if (p && typeof p === 'object') {
-              recoveredRemarks = { ...recoveredRemarks, ...p };
-            }
-          } catch (e) {}
-        }
-      }
-
-      let recoveredLines: Record<string, { text: string; updatedAt: number | null }> = {};
-      for (const k of lineKeys) {
-        const val = localStorage.getItem(k);
-        if (val) {
-          try {
-            const p = JSON.parse(val);
-            if (p && typeof p === 'object') {
-              recoveredLines = { ...recoveredLines, ...p };
-            }
-          } catch (e) {}
-        }
-      }
-
-      if (recoveredData) {
-        setData(prev => (prev && prev.length > 0 ? prev : recoveredData));
-      }
-      if (Object.keys(recoveredRemarks).length > 0) {
-        setRemarks(prev => ({ ...recoveredRemarks, ...prev }));
-      }
-      if (Object.keys(recoveredLines).length > 0) {
-        setProductionLines(prev => ({ ...recoveredLines, ...prev }));
-      }
     } catch (e) {}
 
     return () => {
       isMounted = false;
       eventSource?.close();
     };
-  }, []);
+  }, [updateDashboardData]);
 
   const handleRemarkChange = async (id: string, text: string) => {
     const updated = Date.now();
     const remarkData = { text, updatedAt: updated };
     
-    // 1. Update local state immediately for responsiveness
     setRemarks(prev => {
       const next = { ...prev, [id]: remarkData };
       try {
@@ -1028,26 +1216,13 @@ export function Dashboard() {
       return next;
     });
 
-    // 2. Persist to Firestore (Primary) using Transaction to single document
     try {
       const remarksRef = doc(db, 'remarks_v2', 'all');
-      await runTransaction(db, async (transaction) => {
-        const snap = await transaction.get(remarksRef);
-        if (!snap.exists()) {
-          transaction.set(remarksRef, { [id]: remarkData });
-        } else {
-          transaction.update(remarksRef, { [id]: remarkData });
-        }
-      });
+      await setDoc(remarksRef, { [id]: remarkData }, { merge: true });
     } catch (err) {
-      console.warn('Firestore Transaction Failed, attempting fallback:', err);
-      // Last-ditch effort if transaction fails
-      try {
-        await setDoc(doc(db, 'remarks', id), remarkData);
-      } catch (e) {}
+      console.warn('Firestore remark save notice:', err);
     }
 
-    // 3. Optional: Sync to Server API for redundancy
     fetch('/api/remarks', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1069,19 +1244,9 @@ export function Dashboard() {
 
     try {
       const linesRef = doc(db, 'production_lines_v2', 'all');
-      await runTransaction(db, async (transaction) => {
-        const snap = await transaction.get(linesRef);
-        if (!snap.exists()) {
-          transaction.set(linesRef, { [id]: lineData });
-        } else {
-          transaction.update(linesRef, { [id]: lineData });
-        }
-      });
+      await setDoc(linesRef, { [id]: lineData }, { merge: true });
     } catch (err) {
-      console.warn('Firestore Transaction Failed for production line:', err);
-      try {
-        await setDoc(doc(db, 'production_lines', id), lineData);
-      } catch (e) {}
+      console.warn('Firestore production line save notice:', err);
     }
 
     fetch('/api/production-lines', {
@@ -1093,63 +1258,114 @@ export function Dashboard() {
 
   const persistDashboardData = async (parsedData: ProductionOrder[]) => {
     setLoadingState('uploading');
+    setSyncStatus('syncing');
+    setError(null);
     setUploadProgress({ current: 0, total: parsedData.length });
 
+    const cleanedData: ProductionOrder[] = parsedData.map(item => ({
+      id: String(item.id || ''),
+      legacyId: String(item.legacyId || ''),
+      buyer: String(item.buyer || ''),
+      groupTechClass: String(item.groupTechClass || ''),
+      buyerDivisionName: String(item.buyerDivisionName || ''),
+      styleNo: String(item.styleNo || ''),
+      custStyleNo: String(item.custStyleNo || ''),
+      vpoNo: String(item.vpoNo || ''),
+      shipmentMode: String(item.shipmentMode || ''),
+      colorCode: String(item.colorCode || ''),
+      colorName: String(item.colorName || ''),
+      destination: String(item.destination || ''),
+      packMethod: String(item.packMethod || ''),
+      scheduleNo: String(item.scheduleNo || ''),
+      planDelDate: String(item.planDelDate || ''),
+      ped: String(item.ped || ''),
+      weekNo: String(item.weekNo || ''),
+      coQty: Number.isFinite(Number(item.coQty)) ? Number(item.coQty) : 0,
+      cumSewInQty: Number.isFinite(Number(item.cumSewInQty)) ? Number(item.cumSewInQty) : 0,
+      cumSewOutQty: Number.isFinite(Number(item.cumSewOutQty)) ? Number(item.cumSewOutQty) : 0,
+      cumSewOutRejQty: Number.isFinite(Number(item.cumSewOutRejQty)) ? Number(item.cumSewOutRejQty) : 0,
+      cumCTNQty: Number.isFinite(Number(item.cumCTNQty)) ? Number(item.cumCTNQty) : 0,
+      statusText: String(item.statusText || ''),
+      deliveredQty: Number.isFinite(Number(item.deliveredQty)) ? Number(item.deliveredQty) : 0,
+      productionLine: String(item.productionLine || ''),
+      remark: String(item.remark || ''),
+    }));
+
     const now = Date.now();
-    const uploadId = now.toString();
+    const uploadId = `${now}_${Math.random().toString(36).slice(2, 7)}`;
 
-    // 1. Immediately store in localStorage
-    try {
-      localStorage.setItem('production_dashboard_data', JSON.stringify(parsedData));
-    } catch (e) {}
+    updateDashboardData(cleanedData, now, 'upload', uploadId);
 
-    // 2. Persist to Firestore (Primary) - Using Chunked Strategy for large datasets
-    try {
-      const CHUNK_SIZE = 400; // Safe size to stay under 1MB per doc
-      const chunks: ProductionOrder[][] = [];
-      for (let i = 0; i < parsedData.length; i += CHUNK_SIZE) {
-        chunks.push(parsedData.slice(i, i + CHUNK_SIZE));
-      }
-
-      // First, clear old chunks to avoid orphans if count decreases
-      const existingDocs = await getDocs(collection(db, 'dashboardData'));
-      const batch = writeBatch(db);
-      existingDocs.forEach(d => {
-        if (d.id.startsWith('chunk_') || d.id === 'main') {
-          batch.delete(d.ref);
-        }
-      });
-      await batch.commit();
-
-      // Write new chunks
-      for (let i = 0; i < chunks.length; i++) {
-        await setDoc(doc(db, 'dashboardData', `chunk_${i}`), {
-          orders: chunks[i],
-          uploadId
-        });
-        setUploadProgress(prev => ({ ...prev, current: Math.min((i + 1) * CHUNK_SIZE, parsedData.length) }));
-      }
-
-      // Write meta doc last to trigger sync on other PCs
-      await setDoc(doc(db, 'dashboardData', 'meta'), {
-        chunkCount: chunks.length,
-        lastUpdated: now,
-        uploadId: uploadId
-      });
-
-      setLoadingState('idle');
-    } catch (err: any) {
-      console.error('Firestore Save Failed:', err);
-      setError(`Database Error: ${err.message || 'Failed to save data'}. Your data is still visible locally but might not sync to other PCs.`);
-      setLoadingState('idle');
-    }
-
-    // 3. Persist to Server API (Background Backup)
     fetch('/api/dashboard', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: parsedData, lastUpdated: now, uploadId })
+      body: JSON.stringify({ data: cleanedData, lastUpdated: now, uploadId })
     }).catch(() => {});
+
+    try {
+      const compressedGzip = await compressOrdersToBase64(cleanedData);
+      if (compressedGzip && compressedGzip.length < 750000) {
+        await setDoc(doc(db, 'dashboard_v3', 'main'), {
+          compressedGzip,
+          format: 'gzip_v1',
+          chunkCount: 1,
+          totalCount: cleanedData.length,
+          lastUpdated: now,
+          uploadId,
+          serverUpdatedAt: serverTimestamp(),
+        });
+      } else {
+        const CHUNK_SIZE = 250;
+        const chunks: ProductionOrder[][] = [];
+        for (let i = 0; i < cleanedData.length; i += CHUNK_SIZE) {
+          chunks.push(cleanedData.slice(i, i + CHUNK_SIZE));
+        }
+
+        let syncedRows = 0;
+        if (chunks.length > 1) {
+          for (let batchStart = 1; batchStart < chunks.length; batchStart += 4) {
+            const batchIndices = [];
+            for (let j = batchStart; j < Math.min(batchStart + 4, chunks.length); j++) {
+              batchIndices.push(j);
+            }
+            await Promise.all(
+              batchIndices.map(async (idx) => {
+                await setDoc(doc(db, 'dashboard_v3', `part_${idx}`), {
+                  orders: chunks[idx],
+                  uploadId
+                });
+                syncedRows += chunks[idx].length;
+              })
+            );
+            setUploadProgress({ current: syncedRows, total: cleanedData.length });
+          }
+        }
+
+        await setDoc(doc(db, 'dashboard_v3', 'main'), {
+          orders: chunks[0] || [],
+          chunkCount: chunks.length,
+          totalCount: cleanedData.length,
+          lastUpdated: now,
+          uploadId,
+          serverUpdatedAt: serverTimestamp(),
+        });
+      }
+
+      setUploadProgress({ current: cleanedData.length, total: cleanedData.length });
+      setSyncStatus('synced');
+      setError(null);
+      setLoadingState('idle');
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      console.error('Firestore Save Failed:', err);
+      setSyncStatus('error');
+      setError(
+        isFirestoreQuotaError(msg)
+          ? 'Firestore daily quota exceeded! Your data is visible locally but may not sync to other PCs until quota resets.'
+          : `Database Error: ${msg || 'Failed to save data'}. Your data is still visible locally but might not sync to other PCs.`
+      );
+      setLoadingState('idle');
+    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1358,25 +1574,11 @@ export function Dashboard() {
               return merged;
             });
 
-            // Sync extracted remarks to Firestore in background (Optimized)
+            // Sync extracted remarks to Firestore in background (Single-Doc Optimized)
             const syncExtracted = async () => {
               try {
-                // Store all in the single document for optimized sync
                 const remarksRef = doc(db, 'remarks_v2', 'all');
-                const snap = await getDoc(remarksRef);
-                const existing = snap.exists() ? snap.data() : {};
-                await setDoc(remarksRef, { ...existing, ...excelExtractedRemarks }, { merge: true });
-                
-                // Legacy support for older clients
-                const keys = Object.keys(excelExtractedRemarks);
-                for (let i = 0; i < Math.min(keys.length, 100); i += 500) { // Limit legacy sync to avoid quota hit
-                  const batch = writeBatch(db);
-                  const chunk = keys.slice(i, i + 500);
-                  chunk.forEach(id => {
-                    batch.set(doc(db, 'remarks', id), excelExtractedRemarks[id]);
-                  });
-                  await batch.commit();
-                }
+                await setDoc(remarksRef, excelExtractedRemarks, { merge: true });
               } catch (err) {
                 console.error("Batch remark sync failed", err);
               }
@@ -1386,8 +1588,6 @@ export function Dashboard() {
 
           parsedData.sort((a, b) => a.planDelDate.localeCompare(b.planDelDate));
 
-          setData(parsedData);
-          setLastUpdated(Date.now());
           persistDashboardData(parsedData);
           
           setSearchTerm('');
@@ -1399,6 +1599,7 @@ export function Dashboard() {
           setFilterPackMethod([]);
           setFilterRemark([]);
           setFilterPED([]);
+          setFilterProductionLine([]);
 
         } catch (err: any) {
           console.error("Error parsing Excel file", err);
@@ -1497,10 +1698,11 @@ export function Dashboard() {
       }
 
       const itemRemarkText = getRowRemark(item, remarks, normalizedRemarksMap).text.trim();
+      const itemProdLineText = getRowProductionLine(item, productionLines).text.trim();
       const matchesSearch = searchTerm === '' || 
         Object.values(item).some(val => 
           String(val).toLowerCase().includes(searchTerm.toLowerCase())
-        ) || itemRemarkText.toLowerCase().includes(searchTerm.toLowerCase());
+        ) || itemRemarkText.toLowerCase().includes(searchTerm.toLowerCase()) || itemProdLineText.toLowerCase().includes(searchTerm.toLowerCase());
       
       const matchesBuyer = filterBuyer.length === 0 || filterBuyer.includes(String(item.buyer));
       const matchesWeek = filterWeekNo.length === 0 || filterWeekNo.includes(String(item.weekNo));
@@ -1523,9 +1725,12 @@ export function Dashboard() {
       const pedVal = (item.ped && item.ped.trim()) ? item.ped.trim() : '(Empty)';
       const matchesPED = filterPED.length === 0 || filterPED.includes(pedVal);
 
-      return matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesPED;
+      const normalizedItemProdLine = itemProdLineText.toUpperCase();
+      const matchesProductionLine = filterProductionLine.length === 0 || filterProductionLine.some(pl => pl === normalizedItemProdLine || (pl === '(Empty)' && normalizedItemProdLine === ''));
+
+      return matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesPED && matchesProductionLine;
     });
-  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, remarks, sixWeekWindow]);
+  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, filterProductionLine, remarks, productionLines, sixWeekWindow]);
 
   const rowVirtualizer = useVirtualizer({
     count: filteredItems.length,
@@ -1547,17 +1752,26 @@ export function Dashboard() {
     return Array.from(suggestions).sort();
   }, [remarks]);
 
+  const uniqueProductionLinesList = useMemo(() => {
+    const suggestions = new Set<string>();
+    Object.values(productionLines).forEach((l: { text: string; updatedAt: number | null }) => {
+      if (l?.text && l.text.trim()) suggestions.add(l.text.trim().toUpperCase());
+    });
+    return Array.from(suggestions).sort();
+  }, [productionLines]);
+
   // Helper to get unique options based on current filters (excluding the filter itself)
-  const getUniqueOptions = useCallback((field: keyof ProductionOrder | 'remark' | 'ped') => {
+  const getUniqueOptions = useCallback((field: keyof ProductionOrder | 'remark' | 'ped' | 'productionLine') => {
     if (!data) return [];
     const options = new Set<string>();
     
     data.forEach(item => {
       const itemRemarkText = getRowRemark(item, remarks, normalizedRemarksMap).text.trim();
+      const itemProdLineText = getRowProductionLine(item, productionLines).text.trim();
       const matchesSearch = searchTerm === '' || 
         Object.values(item).some(val => 
           String(val).toLowerCase().includes(searchTerm.toLowerCase())
-        ) || itemRemarkText.toLowerCase().includes(searchTerm.toLowerCase());
+        ) || itemRemarkText.toLowerCase().includes(searchTerm.toLowerCase()) || itemProdLineText.toLowerCase().includes(searchTerm.toLowerCase());
       
       const matchesBuyer = field === 'buyer' || filterBuyer.length === 0 || filterBuyer.includes(String(item.buyer));
       const matchesWeek = field === 'weekNo' || filterWeekNo.length === 0 || filterWeekNo.includes(String(item.weekNo));
@@ -1579,11 +1793,16 @@ export function Dashboard() {
       const pedVal = (item.ped && item.ped.trim()) ? item.ped.trim() : '(Empty)';
       const matchesPED = field === 'ped' || filterPED.length === 0 || filterPED.includes(pedVal);
 
-      if (matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesPED) {
+      const normalizedItemProdLine = itemProdLineText.toUpperCase();
+      const matchesProductionLine = field === 'productionLine' || filterProductionLine.length === 0 || filterProductionLine.some(pl => pl === normalizedItemProdLine || (pl === '(Empty)' && normalizedItemProdLine === ''));
+
+      if (matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesPED && matchesProductionLine) {
         if (field === 'remark') {
           options.add(normalizedItemRemark === '' ? '(Empty)' : normalizedItemRemark);
         } else if (field === 'ped') {
           options.add(pedVal);
+        } else if (field === 'productionLine') {
+          options.add(normalizedItemProdLine === '' ? '(Empty)' : normalizedItemProdLine);
         } else {
           options.add(String(item[field as keyof ProductionOrder]));
         }
@@ -1591,7 +1810,7 @@ export function Dashboard() {
     });
     
     return Array.from(options).filter(Boolean);
-  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, remarks]);
+  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, filterProductionLine, remarks, productionLines]);
 
   // Unique values for dropdowns (strictly restricted to the 6-week window)
   const uniqueBuyers = useMemo(() => Array.from(new Set([...getUniqueOptions('buyer'), ...filterBuyer])).sort(), [getUniqueOptions, filterBuyer]);
@@ -1601,6 +1820,7 @@ export function Dashboard() {
   const uniquePackMethods = useMemo(() => Array.from(new Set([...getUniqueOptions('packMethod'), ...filterPackMethod])).sort(), [getUniqueOptions, filterPackMethod]);
   const uniqueRemarks = useMemo(() => Array.from(new Set([...getUniqueOptions('remark'), ...filterRemark])).sort(), [getUniqueOptions, filterRemark]);
   const uniquePEDs = useMemo(() => Array.from(new Set([...getUniqueOptions('ped'), ...filterPED])).sort(), [getUniqueOptions, filterPED]);
+  const uniqueProductionLines = useMemo(() => Array.from(new Set([...getUniqueOptions('productionLine'), ...filterProductionLine])).sort(), [getUniqueOptions, filterProductionLine]);
 
   // Summary Metrics
   const summary = useMemo(() => {
@@ -1782,6 +2002,12 @@ export function Dashboard() {
         ))}
       </datalist>
 
+      <datalist id="production-line-options">
+        {uniqueProductionLinesList.map((line, idx) => (
+          <option key={idx} value={line} />
+        ))}
+      </datalist>
+
       <input 
         id="dashboard-header-file-upload"
         type="file" 
@@ -1801,7 +2027,7 @@ export function Dashboard() {
                 Powered by DILEEPA WICKRAMASINGHE
               </span>
             </div>
-            <p className="text-slate-500 mt-1 text-xs md:text-sm flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
+            <div className="text-slate-500 mt-1 text-xs md:text-sm flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2 flex-wrap">
               <span>Item-level fulfillment details for the next 6 weeks.</span>
               {lastUpdated && (
                 <span className="text-slate-600 font-medium flex items-center gap-1.5 truncate">
@@ -1810,12 +2036,41 @@ export function Dashboard() {
                   OrderBook Updated: {new Date(lastUpdated).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}
                 </span>
               )}
-              <span className="text-slate-400 font-medium flex items-center gap-1.5 truncate">
+              <span className="font-medium flex items-center gap-1.5 truncate">
                 <span className="hidden sm:inline text-slate-300">•</span>
-                <div className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse"></div>
-                Cloud Sync Active
+                {syncStatus === 'error' ? (
+                  <span className="text-rose-600 flex items-center gap-1.5">
+                    <span className="inline-block w-2 h-2 bg-rose-500 rounded-full"></span>
+                    Cloud Sync Error
+                  </span>
+                ) : syncStatus === 'syncing' || syncStatus === 'connecting' ? (
+                  <span className="text-indigo-600 flex items-center gap-1.5">
+                    <Loader2 className="w-3 h-3 animate-spin inline-block" />
+                    {syncStatus === 'connecting' ? 'Connecting Cloud...' : 'Syncing Cloud...'}
+                  </span>
+                ) : (
+                  <span className="text-slate-400 flex items-center gap-1.5">
+                    <span className="inline-block w-2 h-2 bg-emerald-500 rounded-full animate-pulse"></span>
+                    Cloud Sync Active
+                  </span>
+                )}
+                <button
+                  onClick={handleManualCloudSync}
+                  disabled={syncStatus === 'syncing'}
+                  title="Refresh latest Orderbook from Cloud"
+                  className="ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:text-indigo-600 bg-slate-100 hover:bg-indigo-50 rounded border border-slate-200 transition-colors disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                  Sync
+                </button>
               </span>
-            </p>
+            </div>
+            {error && (
+              <div className="mt-2 px-3 py-2 bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-2 text-xs text-rose-700">
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2 md:gap-3">
             <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200 w-full sm:w-auto">
@@ -1949,12 +2204,19 @@ export function Dashboard() {
                 selectedValues={filterPED}
                 onChange={setFilterPED}
               />
+
+              <MultiSelectDropdown 
+                label="Prod. Lines"
+                options={uniqueProductionLines}
+                selectedValues={filterProductionLine}
+                onChange={setFilterProductionLine}
+              />
             </div>
             
             <div className="grid grid-cols-3 sm:flex gap-2 w-full sm:w-auto">
               <button 
                 onClick={() => {
-                  setSearchTerm(''); setFilterBuyer([]); setFilterWeekNo([]); setFilterStatus([]); setFilterShipmentMode([]); setFilterDestination([]); setFilterPackMethod([]); setFilterRemark([]); setFilterPED([]);
+                  setSearchTerm(''); setFilterBuyer([]); setFilterWeekNo([]); setFilterStatus([]); setFilterShipmentMode([]); setFilterDestination([]); setFilterPackMethod([]); setFilterRemark([]); setFilterPED([]); setFilterProductionLine([]);
                 }}
                 className="px-2 py-2 bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 rounded-lg text-xs font-medium transition-colors whitespace-nowrap"
               >
@@ -2212,7 +2474,8 @@ export function Dashboard() {
           destinations: filterDestination,
           packMethods: filterPackMethod,
           remarksFilter: filterRemark,
-          peds: filterPED
+          peds: filterPED,
+          productionLinesFilter: filterProductionLine
         }}
       />
 
@@ -2275,11 +2538,7 @@ export function Dashboard() {
               const dashRes = await fetch('/api/dashboard');
               const serverDash = await safeJson(dashRes);
               if (serverDash?.data && Array.isArray(serverDash.data) && serverDash.data.length > 0) {
-                setData(serverDash.data);
-                if (serverDash.lastUpdated) setLastUpdated(serverDash.lastUpdated);
-                try {
-                  localStorage.setItem('production_dashboard_data', JSON.stringify(serverDash.data));
-                } catch (e) {}
+                updateDashboardData(serverDash.data, serverDash.lastUpdated || Date.now(), 'manual_sync', serverDash.uploadId);
               }
 
               setTimeout(() => setRecoveryMessage(null), 6000);

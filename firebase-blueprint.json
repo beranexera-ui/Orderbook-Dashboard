@@ -18,9 +18,13 @@
     },
     "DashboardData": {
       "title": "Dashboard Data",
-      "description": "The main dashboard state",
+      "description": "The main compressed or chunked dashboard state",
       "type": "object",
       "properties": {
+        "compressedGzip": { "type": "string" },
+        "format": { "type": "string" },
+        "chunkCount": { "type": "number" },
+        "totalCount": { "type": "number" },
         "orders": {
           "type": "array",
           "items": { "$ref": "ProductionOrder" }
@@ -29,9 +33,9 @@
         "uploadId": { "type": "string" }
       }
     },
-    "Remark": {
-      "title": "Remark",
-      "description": "A user-added remark for an order",
+    "AnnotationMap": {
+      "title": "Annotation Map",
+      "description": "Consolidated per-row text annotations keyed by order ID",
       "type": "object",
       "properties": {
         "text": { "type": "string" },
@@ -40,13 +44,21 @@
     }
   },
   "firestore": {
-    "dashboardData/main": {
+    "dashboard_v3/main": {
       "schema": "DashboardData",
-      "description": "Stores the central dashboard order data"
+      "description": "Stores the central compressed or initial chunk dashboard order data"
     },
-    "remarks/{remarkId}": {
-      "schema": "Remark",
-      "description": "Stores individual remarks for orders"
+    "dashboard_v3/{partId}": {
+      "schema": "DashboardData",
+      "description": "Stores overflow chunks when orderbook exceeds single-document limit"
+    },
+    "remarks_v2/all": {
+      "schema": "AnnotationMap",
+      "description": "Consolidated remarks map keyed by order ID"
+    },
+    "production_lines_v2/all": {
+      "schema": "AnnotationMap",
+      "description": "Consolidated production lines map keyed by order ID"
     }
   }
 }
