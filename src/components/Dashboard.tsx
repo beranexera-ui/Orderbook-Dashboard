@@ -94,8 +94,8 @@ export function MultiSelectDropdown({
       {isOpen && (
         <div className="absolute z-50 w-full min-w-[200px] mt-1 bg-white border border-slate-200 rounded-lg shadow-lg max-h-60 overflow-y-auto">
           <div className="p-1.5 space-y-0.5">
-            {options.map(option => (
-              <label key={option} className="flex items-center p-2 hover:bg-slate-50 rounded-md cursor-pointer transition-colors">
+            {options.map((option, idx) => (
+              <label key={`${option}_${idx}`} className="flex items-center p-2 hover:bg-slate-50 rounded-md cursor-pointer transition-colors">
                 <input 
                   type="checkbox" 
                   checked={selectedValues.includes(option)}
@@ -415,10 +415,15 @@ export function getSixWeeksWindow(): { start: Date; end: Date; weekNumbers: Set<
 
 function parseExcelDate(val: any): Date | null {
   if (val == null || val === '') return null;
-  if (val instanceof Date && !isNaN(val.getTime())) return val;
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return new Date(val.getFullYear(), val.getMonth(), val.getDate());
+  }
   if (typeof val === 'number') {
-    if (val > 30000 && val < 60000) {
-      return new Date(Math.round((val - 25569) * 86400 * 1000));
+    if (val > 1000 && val < 100000) {
+      const utcDate = new Date(Math.round((val - 25569) * 86400 * 1000));
+      if (!isNaN(utcDate.getTime())) {
+        return new Date(utcDate.getUTCFullYear(), utcDate.getUTCMonth(), utcDate.getUTCDate());
+      }
     }
   }
   const str = String(val).trim();
@@ -434,10 +439,15 @@ function parseExcelDate(val: any): Date | null {
   }
   if (/^\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{4}$/.test(str)) {
     const parts = str.split(/[\/\-\.]/);
-    const d = parseInt(parts[0], 10);
-    const m = parseInt(parts[1], 10) - 1;
+    let d = parseInt(parts[0], 10);
+    let m = parseInt(parts[1], 10);
     const y = parseInt(parts[2], 10);
-    return new Date(y, m, d);
+    if (m > 12 && d <= 12) {
+      const tmp = d;
+      d = m;
+      m = tmp;
+    }
+    return new Date(y, m - 1, d);
   }
   const parsed = new Date(str);
   if (!isNaN(parsed.getTime())) return parsed;
@@ -474,7 +484,99 @@ function getVal(row: any, searchKeys: string[]): any {
       }
     }
   }
+  const alphaKeys = searchKeys.map(k => k.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  for (const key of Object.keys(row)) {
+    const alphaKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (alphaKeys.includes(alphaKey)) {
+      if (row[key] !== undefined && row[key] !== null && row[key] !== '') {
+        return row[key];
+      }
+    }
+  }
   return undefined;
+}
+
+const HEADER_MATCH_KEYWORDS = new Set([
+  'buyer', 'customer', 'buyername', 'styleno', 'style', 'custstyleno', 'vpono', 'vpo', 'pono',
+  'scheduleno', 'schedule', 'plandeldate', 'plandeliverydate', 'deldate', 'deliverydate',
+  'coqty', 'orderqty', 'weekno', 'week', 'colorcode', 'colorname', 'destination',
+  'shipmentmode', 'packmethod', 'cumsewoutqty', 'cumsewinqty', 'deliveredqty', 'ped', 'prodwarehouse'
+]);
+
+function extractSheetRows(workbook: XLSX.WorkBook): any[] {
+  let bestSheetName = workbook.SheetNames[0];
+  let bestHeaderIdx = -1;
+  let bestScore = 0;
+  let bestMatrix: any[][] = [];
+
+  for (const sheetName of workbook.SheetNames) {
+    const ws = workbook.Sheets[sheetName];
+    if (!ws) continue;
+    const matrix = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '' });
+    if (!Array.isArray(matrix) || matrix.length === 0) continue;
+
+    const scanLimit = Math.min(30, matrix.length);
+    for (let r = 0; r < scanLimit; r++) {
+      const row = matrix[r];
+      if (!Array.isArray(row)) continue;
+      let score = 0;
+      const seen = new Set<string>();
+      for (const cell of row) {
+        const norm = String(cell ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (norm && HEADER_MATCH_KEYWORDS.has(norm) && !seen.has(norm)) {
+          seen.add(norm);
+          score += 1;
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestSheetName = sheetName;
+        bestHeaderIdx = r;
+        bestMatrix = matrix;
+      }
+    }
+  }
+
+  if (bestHeaderIdx >= 0 && bestScore >= 2 && bestMatrix.length > bestHeaderIdx + 1) {
+    const rawHeaders = bestMatrix[bestHeaderIdx] || [];
+    const colCounts = new Map<string, number>();
+    const headers = rawHeaders.map((h, idx) => {
+      const cleaned = String(h ?? '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+      const base = cleaned || `__COL_${idx}`;
+      const count = colCounts.get(base) || 0;
+      colCounts.set(base, count + 1);
+      return count === 0 ? base : `${base}_${count}`;
+    });
+
+    const rows: Record<string, any>[] = [];
+    for (let r = bestHeaderIdx + 1; r < bestMatrix.length; r++) {
+      const rawRow = bestMatrix[r];
+      if (!Array.isArray(rawRow)) continue;
+      const obj: Record<string, any> = {};
+      let hasAnyValue = false;
+      for (let c = 0; c < headers.length; c++) {
+        const val = rawRow[c];
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+          hasAnyValue = true;
+        }
+        obj[headers[c]] = val ?? '';
+      }
+      if (hasAnyValue) {
+        rows.push(obj);
+      }
+    }
+    if (rows.length > 0) return rows;
+  }
+
+  for (const sheetName of workbook.SheetNames) {
+    const ws = workbook.Sheets[sheetName];
+    if (!ws) continue;
+    const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+    if (Array.isArray(rows) && rows.length > 0) {
+      return rows;
+    }
+  }
+  return [];
 }
 
 async function safeJson(res: Response) {
@@ -634,10 +736,14 @@ async function decompressOrdersFromBase64(base64: string): Promise<ProductionOrd
   const decompressedText = await new Response(stream).text();
   const parsed = JSON.parse(decompressedText);
   if (!Array.isArray(parsed)) return [];
-  return parsed.map((row: any) => {
-    if (!Array.isArray(row)) return row as ProductionOrder;
+  return parsed.map((row: any, idx: number) => {
+    if (!Array.isArray(row)) {
+      const rId = String(row?.id ?? '').trim();
+      return (!rId || /^[_-]+$/.test(rId)) ? { ...row, id: `row_${idx}` } as ProductionOrder : (row as ProductionOrder);
+    }
+    const rawId = String(row[0] ?? '').trim();
     return {
-      id: String(row[0] ?? ''),
+      id: (!rawId || /^[_-]+$/.test(rawId)) ? `row_${idx}` : rawId,
       legacyId: String(row[1] ?? ''),
       buyer: String(row[2] ?? ''),
       groupTechClass: String(row[3] ?? ''),
@@ -675,7 +781,12 @@ export function Dashboard() {
         const val = localStorage.getItem(k);
         if (val) {
           const parsed = JSON.parse(val);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return parsed.map((item: any, idx: number) => {
+              const rawId = String(item?.id ?? '').trim();
+              return (!rawId || /^[_-]+$/.test(rawId)) ? { ...item, id: `row_${idx}` } : item;
+            });
+          }
         }
       }
     } catch (e) {}
@@ -746,6 +857,8 @@ export function Dashboard() {
   const [syncStatus, setSyncStatus] = useState<'connecting' | 'synced' | 'syncing' | 'error'>('connecting');
   const [listenerNonce, setListenerNonce] = useState(0);
   const retryAttemptRef = useRef(0);
+  const pendingLocalUploadRef = useRef<{ uploadId: string; synced: boolean } | null>(null);
+  const [enforceSixWeekWindow, setEnforceSixWeekWindow] = useState(true);
 
   // Filters State
   const [searchTerm, setSearchTerm] = useState('');
@@ -797,14 +910,18 @@ export function Dashboard() {
     const isNewerTimestamp = timestamp > lastUpdatedRef.current;
 
     if (isAuthoritative || isLiveSsePush || hasNoData || (isNewerTimestamp && (!uploadId || uploadId !== appliedCloudUploadIdRef.current))) {
+      const sanitizedOrders = newOrders.map((item, idx) => {
+        const rawId = String(item.id || '').trim();
+        return (!rawId || /^[_-]+$/.test(rawId)) ? { ...item, id: `row_${idx}` } : item;
+      });
       lastUpdatedRef.current = timestamp;
       if (uploadId) {
         appliedCloudUploadIdRef.current = uploadId;
       }
-      dataRef.current = newOrders;
+      dataRef.current = sanitizedOrders;
       setLastUpdated(timestamp);
-      setData(newOrders);
-      saveLocalDashboardCache(newOrders, timestamp, uploadId);
+      setData(sanitizedOrders);
+      saveLocalDashboardCache(sanitizedOrders, timestamp, uploadId);
     }
   }, [saveLocalDashboardCache]);
 
@@ -813,6 +930,16 @@ export function Dashboard() {
 
     const cloudUploadId = String(mainData.uploadId || mainData.lastUpdated || '');
     const expectedTotal = typeof mainData.totalCount === 'number' ? mainData.totalCount : null;
+
+    // Never let a stale/unsynced cloud snapshot overwrite a fresh local Excel upload on this PC
+    if (
+      !forceServerParts &&
+      pendingLocalUploadRef.current &&
+      !pendingLocalUploadRef.current.synced &&
+      cloudUploadId !== pendingLocalUploadRef.current.uploadId
+    ) {
+      return;
+    }
 
     if (
       !forceServerParts &&
@@ -931,6 +1058,7 @@ export function Dashboard() {
   }, [updateDashboardData]);
 
   const handleManualCloudSync = useCallback(async () => {
+    pendingLocalUploadRef.current = null;
     setSyncStatus('syncing');
     setError(null);
     try {
@@ -984,7 +1112,9 @@ export function Dashboard() {
       if (!isMounted) return;
       retryAttemptRef.current = 0;
       if (!snap.exists()) {
-        await loadLegacyTargetedFallback();
+        if (!pendingLocalUploadRef.current) {
+          await loadLegacyTargetedFallback();
+        }
         if (isMounted) setSyncStatus('synced');
         return;
       }
@@ -1293,6 +1423,7 @@ export function Dashboard() {
 
     const now = Date.now();
     const uploadId = `${now}_${Math.random().toString(36).slice(2, 7)}`;
+    pendingLocalUploadRef.current = { uploadId, synced: false };
 
     updateDashboardData(cleanedData, now, 'upload', uploadId);
 
@@ -1302,7 +1433,7 @@ export function Dashboard() {
       body: JSON.stringify({ data: cleanedData, lastUpdated: now, uploadId })
     }).catch(() => {});
 
-    try {
+    const cloudWritePromise = (async () => {
       const compressedGzip = await compressOrdersToBase64(cleanedData);
       if (compressedGzip && compressedGzip.length < 750000) {
         await setDoc(doc(db, 'dashboard_v3', 'main'), {
@@ -1350,19 +1481,32 @@ export function Dashboard() {
           serverUpdatedAt: serverTimestamp(),
         });
       }
+    })();
 
+    // Ensure loading spinner never locks indefinitely if Firestore long-polling stalls
+    const timeoutId = setTimeout(() => {
+      setLoadingState(prev => (prev === 'uploading' ? 'idle' : prev));
+    }, 15000);
+
+    try {
+      await cloudWritePromise;
+      clearTimeout(timeoutId);
+      if (pendingLocalUploadRef.current?.uploadId === uploadId) {
+        pendingLocalUploadRef.current.synced = true;
+      }
       setUploadProgress({ current: cleanedData.length, total: cleanedData.length });
       setSyncStatus('synced');
       setError(null);
       setLoadingState('idle');
     } catch (err: any) {
+      clearTimeout(timeoutId);
       const msg = err?.message || String(err);
       console.error('Firestore Save Failed:', err);
       setSyncStatus('error');
       setError(
         isFirestoreQuotaError(msg)
-          ? 'Firestore daily quota exceeded! Your data is visible locally but may not sync to other PCs until quota resets.'
-          : `Database Error: ${msg || 'Failed to save data'}. Your data is still visible locally but might not sync to other PCs.`
+          ? 'Firestore daily quota exceeded! Your uploaded Excel data is loaded locally, but cloud sync to other PCs will resume after quota resets.'
+          : `Cloud Sync Notice: ${msg || 'Failed to save to Firestore'}. Your uploaded Excel data is visible locally.`
       );
       setLoadingState('idle');
     }
@@ -1390,12 +1534,10 @@ export function Dashboard() {
           if (arrayBuffer) {
             try {
               const workbook = XLSX.read(arrayBuffer, { type: 'array' });
-              const firstSheetName = workbook.SheetNames[0];
-              const worksheet = workbook.Sheets[firstSheetName];
-              const jsonData = XLSX.utils.sheet_to_json(worksheet);
+              const jsonData = extractSheetRows(workbook);
 
           if (jsonData.length === 0) {
-            setError("The uploaded file appears to be empty.");
+            setError("The uploaded file appears to be empty or has no readable rows.");
             setLoadingState('idle');
             return;
           }
@@ -1414,11 +1556,12 @@ export function Dashboard() {
           );
 
           const isRowExcluded = (row: any) => {
-            return Object.values(row).some(val => {
-              const strVal = String(val).trim().toUpperCase();
-              if (excludedSet.has(strVal)) return true;
-              if (/^VPO(_|\d)/.test(strVal)) return true;
-              return false;
+            const vals = Object.values(row);
+            const hasContent = vals.some(v => v !== undefined && v !== null && String(v).trim() !== '');
+            if (!hasContent) return true;
+            return vals.some(val => {
+              const strVal = String(val ?? '').trim().toUpperCase();
+              return excludedSet.has(strVal);
             });
           };
 
@@ -1428,13 +1571,16 @@ export function Dashboard() {
             return !warehouse || warehouse === 'ERK' || warehouse.includes('ERK');
           };
 
+          const delDateAliases = ['Plan Del Date', 'Plan Del Date ', 'plan del date', 'Plan Delivery Date', 'Plan Del. Date', 'Planned Del Date', 'Delivery Date', 'Del Date'];
+          const weekAliases = ['WEEK NO', 'Week No', 'week no', 'Week', 'Week Number', 'Wk No', 'WK'];
+
           // Primary filter: 6-week window + ERK warehouse
           let targetRows = jsonData.filter((row: any) => {
             if (isRowExcluded(row)) return false;
             if (!isRowERK(row)) return false;
-            const rawPlanDelDate = getVal(row, ['Plan Del Date', 'Plan Del Date ', 'plan del date']);
+            const rawPlanDelDate = getVal(row, delDateAliases);
             const parsedDelDate = parseExcelDate(rawPlanDelDate);
-            const weekNoStr = String(getVal(row, ['WEEK NO', 'Week No', 'week no']) || '').trim();
+            const weekNoStr = String(getVal(row, weekAliases) || '').trim();
             return isDateWithinSixWeeks(parsedDelDate, weekNoStr, windowBounds);
           });
 
@@ -1455,9 +1601,10 @@ export function Dashboard() {
           }
 
           const excelExtractedRemarks: Record<string, { text: string; updatedAt: number }> = {};
+          const excelExtractedProdLines: Record<string, { text: string; updatedAt: number }> = {};
 
           const parsedData: ProductionOrder[] = targetRows.map((row: any, index: number) => {
-            const rawPlanDelDate = getVal(row, ['Plan Del Date', 'Plan Del Date ', 'plan del date']);
+            const rawPlanDelDate = getVal(row, delDateAliases);
             const parsedDelDate = parseExcelDate(rawPlanDelDate);
             
             let planDelDate = '';
@@ -1475,7 +1622,7 @@ export function Dashboard() {
               }
             }
               
-            let weekNo = String(getVal(row, ['WEEK NO', 'Week No', 'week no']) || '').trim();
+            let weekNo = String(getVal(row, weekAliases) || '').trim().replace(/^W(eek)?[\s\-_]*/i, '');
             
             if (!weekNo && parsedDelDate) {
               const d = new Date(Date.UTC(parsedDelDate.getFullYear(), parsedDelDate.getMonth(), parsedDelDate.getDate()));
@@ -1485,29 +1632,31 @@ export function Dashboard() {
               weekNo = Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7).toString();
             }
 
-            const coQty = getNum(row, ['CO Qty', 'CO QTY', 'co qty']);
-            const cumSewOutQty = getNum(row, ['Cum SewOut Qty', 'Cum Sew Out Qty', 'CUM SEWOUT QTY']);
-            const deliveredQty = getNum(row, ['Delivered Qty', 'DELIVERED QTY', 'delivered qty']);
+            const coQty = getNum(row, ['CO Qty', 'CO QTY', 'co qty', 'Order Qty', 'Qty']);
+            const cumSewOutQty = getNum(row, ['Cum SewOut Qty', 'Cum Sew Out Qty', 'CUM SEWOUT QTY', 'SewOut Qty', 'Sew Out Qty']);
+            const deliveredQty = getNum(row, ['Delivered Qty', 'DELIVERED QTY', 'delivered qty', 'Del Qty']);
             const pendingQty = coQty - cumSewOutQty;
             
             let statusText = '';
             if (deliveredQty > 0) {
               statusText = 'Shipped';
-            } else if (cumSewOutQty >= coQty) {
+            } else if (cumSewOutQty >= coQty && coQty > 0) {
               statusText = 'Completed';
+            } else if (cumSewOutQty >= coQty && coQty === 0) {
+              statusText = 'Pending - 0';
             } else {
               statusText = `Pending - ${pendingQty}`;
             }
 
-            const vpoStr = String(getVal(row, ['VPO No', 'vpo no', 'VPO NO', 'VPO']) || '').trim();
-            const schedStr = String(getVal(row, ['Schedule No', 'schedule no', 'SCHEDULE NO', 'Schedule']) || '').trim();
-            const styleStr = String(getVal(row, ['Style No', 'style no', 'STYLE NO', 'Style']) || '').trim();
+            const vpoStr = String(getVal(row, ['VPO No', 'vpo no', 'VPO NO', 'VPO', 'VPO Number', 'PO No']) || '').trim();
+            const schedStr = String(getVal(row, ['Schedule No', 'schedule no', 'SCHEDULE NO', 'Schedule', 'Sch No']) || '').trim();
+            const styleStr = String(getVal(row, ['Style No', 'style no', 'STYLE NO', 'Style', 'Style Number']) || '').trim();
             const colorStr = String(getVal(row, ['Color Code', 'color code', 'COLOR CODE', 'Color']) || '').trim();
-            const destStr = String(getVal(row, ['Destination', 'destination', 'DESTINATION']) || '').trim();
+            const destStr = String(getVal(row, ['Destination', 'destination', 'DESTINATION', 'Dest']) || '').trim();
             
             const legacyIdStr = `${vpoStr}_${schedStr}_${styleStr}_${colorStr}_${destStr}_${planDelDate}`.replace(/[^a-zA-Z0-9_-]/g, '-');
             const stableId = `${vpoStr}_${schedStr}_${styleStr}_${colorStr}_${destStr}`.replace(/[^a-zA-Z0-9_-]/g, '-');
-            const finalId = (stableId === '_____' || !stableId) ? `row_${index}` : stableId;
+            const finalId = (stableId === '____' || stableId === '_____' || !stableId.replace(/_/g, '').replace(/-/g, '')) ? `row_${index}` : stableId;
 
             // Expanded Remark column search
             const rowRemark = String(getVal(row, ['Remark', 'remark', 'REMARK', 'Remarks', 'REMARKS', 'Comment', 'Comments', 'Note', 'Notes', 'Production Remark', 'Production Remarks', 'PROD REMARK', 'PROD REMARKS']) || '').trim();
@@ -1516,6 +1665,14 @@ export function Dashboard() {
               excelExtractedRemarks[finalId] = { text: rowRemark, updatedAt: Date.now() };
               if (legacyIdStr) {
                 excelExtractedRemarks[legacyIdStr] = { text: rowRemark, updatedAt: Date.now() };
+              }
+            }
+
+            const rowProdLine = String(getVal(row, ['Production Line', 'Production Lines', 'Prod Line', 'Prod. Line', 'Line No', 'Line']) || '').trim();
+            if (rowProdLine) {
+              excelExtractedProdLines[finalId] = { text: rowProdLine, updatedAt: Date.now() };
+              if (legacyIdStr) {
+                excelExtractedProdLines[legacyIdStr] = { text: rowProdLine, updatedAt: Date.now() };
               }
             }
 
@@ -1539,13 +1696,13 @@ export function Dashboard() {
             return {
               id: finalId,
               legacyId: legacyIdStr,
-              buyer: String(getVal(row, ['Buyer', 'buyer', 'BUYER']) || ''),
+              buyer: String(getVal(row, ['Buyer', 'buyer', 'BUYER', 'Customer', 'Buyer Name']) || ''),
               groupTechClass: String(getVal(row, ['Group Tech Class', 'group tech class']) || ''),
-              buyerDivisionName: String(getVal(row, ['Buyer Division Name', 'buyer division name']) || ''),
+              buyerDivisionName: String(getVal(row, ['Buyer Division Name', 'buyer division name', 'Division']) || ''),
               styleNo: styleStr,
-              custStyleNo: String(getVal(row, ['Cust Style No', 'cust style no']) || ''),
+              custStyleNo: String(getVal(row, ['Cust Style No', 'cust style no', 'Customer Style']) || ''),
               vpoNo: vpoStr,
-              shipmentMode: String(getVal(row, ['Shipment Mode', 'shipment mode']) || ''),
+              shipmentMode: String(getVal(row, ['Shipment Mode', 'shipment mode', 'Ship Mode']) || ''),
               colorCode: colorStr,
               colorName: String(getVal(row, ['Color Name', 'color name']) || ''),
               destination: destStr,
@@ -1555,15 +1712,22 @@ export function Dashboard() {
               ped: pedStr,
               weekNo: weekNo,
               coQty: coQty,
-              cumSewInQty: getNum(row, ['Cum Sew In Qty', 'Cum SewIn Qty']),
+              cumSewInQty: getNum(row, ['Cum Sew In Qty', 'Cum SewIn Qty', 'Sew In Qty']),
               cumSewOutQty: cumSewOutQty,
-              cumSewOutRejQty: getNum(row, ['Cum Sew Out Rej Qty', 'Cum SewOut Rej Qty']),
-              cumCTNQty: getNum(row, ['Cum CTN Qty', 'CUM CTN QTY', 'Cum Ctn Qty']),
+              cumSewOutRejQty: getNum(row, ['Cum Sew Out Rej Qty', 'Cum SewOut Rej Qty', 'SewOut Rej Qty']),
+              cumCTNQty: getNum(row, ['Cum CTN Qty', 'CUM CTN QTY', 'Cum Ctn Qty', 'CTN Qty']),
               statusText: statusText,
               deliveredQty: deliveredQty,
-              remark: rowRemark // Store it in the object as well
+              productionLine: rowProdLine,
+              remark: rowRemark
             };
-          });
+          }).filter(item => item.buyer || item.styleNo || item.vpoNo || item.scheduleNo || item.coQty > 0);
+
+          if (parsedData.length === 0) {
+            setError("No valid production order columns (Buyer, Style No, VPO No, CO Qty) were detected in this Excel sheet.");
+            setLoadingState('idle');
+            return;
+          }
 
           if (Object.keys(excelExtractedRemarks).length > 0) {
             setRemarks(prev => {
@@ -1580,13 +1744,38 @@ export function Dashboard() {
                 const remarksRef = doc(db, 'remarks_v2', 'all');
                 await setDoc(remarksRef, excelExtractedRemarks, { merge: true });
               } catch (err) {
-                console.error("Batch remark sync failed", err);
+                console.warn("Batch remark sync failed", err);
               }
             };
             syncExtracted();
           }
 
+          if (Object.keys(excelExtractedProdLines).length > 0) {
+            setProductionLines(prev => {
+              const merged = { ...excelExtractedProdLines, ...prev };
+              try {
+                localStorage.setItem('production_dashboard_production_lines', JSON.stringify(merged));
+              } catch (e) {}
+              return merged;
+            });
+
+            const syncExtractedLines = async () => {
+              try {
+                const linesRef = doc(db, 'production_lines_v2', 'all');
+                await setDoc(linesRef, excelExtractedProdLines, { merge: true });
+              } catch (err) {
+                console.warn("Batch production line sync failed", err);
+              }
+            };
+            syncExtractedLines();
+          }
+
           parsedData.sort((a, b) => a.planDelDate.localeCompare(b.planDelDate));
+
+          const hasInSixWeeks = parsedData.some(item =>
+            isDateWithinSixWeeks(parseExcelDate(item.planDelDate), item.weekNo, windowBounds)
+          );
+          setEnforceSixWeekWindow(hasInSixWeeks);
 
           persistDashboardData(parsedData);
           
@@ -1672,6 +1861,8 @@ export function Dashboard() {
       if (
         fileNameLower.endsWith('.xlsx') || 
         fileNameLower.endsWith('.xls') || 
+        fileNameLower.endsWith('.xlsm') || 
+        fileNameLower.endsWith('.xlsb') || 
         fileNameLower.endsWith('.csv') ||
         file.type.includes('spreadsheet') ||
         file.type.includes('excel') ||
@@ -1679,22 +1870,35 @@ export function Dashboard() {
       ) {
         processFile(file);
       } else {
-        setError("Please upload a valid Excel (.xlsx, .xls) or CSV file.");
+        setError("Please upload a valid Excel (.xlsx, .xls, .xlsm, .xlsb) or CSV file.");
       }
     }
   }, []);
 
   const sixWeekWindow = useMemo(() => getSixWeeksWindow(), []);
 
-  // Filter Data strictly clamped to the 6-week window
+  const hasRowsInSixWeekWindow = useMemo(() => {
+    if (!data || data.length === 0) return false;
+    return data.some(item => isDateWithinSixWeeks(parseExcelDate(item.planDelDate), item.weekNo, sixWeekWindow));
+  }, [data, sixWeekWindow]);
+
+  const outsideSixWeekCount = useMemo(() => {
+    if (!data || data.length === 0) return 0;
+    return data.filter(item => !isDateWithinSixWeeks(parseExcelDate(item.planDelDate), item.weekNo, sixWeekWindow)).length;
+  }, [data, sixWeekWindow]);
+
+  const shouldClampSixWeeks = enforceSixWeekWindow && hasRowsInSixWeekWindow;
+
+  // Filter Data (clamped to 6-week window when matching rows exist & enabled, auto-showing all rows otherwise)
   const filteredItems = useMemo(() => {
     if (!data) return [];
     
     return data.filter(item => {
-      // Strictly guarantee no order outside the 6 weeks is ever shown
-      const parsedDel = parseExcelDate(item.planDelDate);
-      if (!isDateWithinSixWeeks(parsedDel, item.weekNo, sixWeekWindow)) {
-        return false;
+      if (shouldClampSixWeeks) {
+        const parsedDel = parseExcelDate(item.planDelDate);
+        if (!isDateWithinSixWeeks(parsedDel, item.weekNo, sixWeekWindow)) {
+          return false;
+        }
       }
 
       const itemRemarkText = getRowRemark(item, remarks, normalizedRemarksMap).text.trim();
@@ -1730,7 +1934,7 @@ export function Dashboard() {
 
       return matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesPED && matchesProductionLine;
     });
-  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, filterProductionLine, remarks, productionLines, sixWeekWindow]);
+  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, filterProductionLine, remarks, productionLines, sixWeekWindow, shouldClampSixWeeks]);
 
   const rowVirtualizer = useVirtualizer({
     count: filteredItems.length,
@@ -1766,6 +1970,13 @@ export function Dashboard() {
     const options = new Set<string>();
     
     data.forEach(item => {
+      if (shouldClampSixWeeks) {
+        const parsedDel = parseExcelDate(item.planDelDate);
+        if (!isDateWithinSixWeeks(parsedDel, item.weekNo, sixWeekWindow)) {
+          return;
+        }
+      }
+
       const itemRemarkText = getRowRemark(item, remarks, normalizedRemarksMap).text.trim();
       const itemProdLineText = getRowProductionLine(item, productionLines).text.trim();
       const matchesSearch = searchTerm === '' || 
@@ -1810,11 +2021,15 @@ export function Dashboard() {
     });
     
     return Array.from(options).filter(Boolean);
-  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, filterProductionLine, remarks, productionLines]);
+  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, filterProductionLine, remarks, productionLines, shouldClampSixWeeks, sixWeekWindow]);
 
-  // Unique values for dropdowns (strictly restricted to the 6-week window)
+  // Unique values for dropdowns (clamped to 6-week window when active)
   const uniqueBuyers = useMemo(() => Array.from(new Set([...getUniqueOptions('buyer'), ...filterBuyer])).sort(), [getUniqueOptions, filterBuyer]);
-  const uniqueWeeks = useMemo(() => Array.from(new Set([...getUniqueOptions('weekNo'), ...filterWeekNo])).filter(w => sixWeekWindow.weekNumbers.has(w)).sort((a,b) => Number(a) - Number(b)), [getUniqueOptions, filterWeekNo, sixWeekWindow]);
+  const uniqueWeeks = useMemo(() => {
+    const opts = Array.from(new Set([...getUniqueOptions('weekNo'), ...filterWeekNo]));
+    const filtered = shouldClampSixWeeks ? opts.filter(w => sixWeekWindow.weekNumbers.has(w)) : opts;
+    return filtered.sort((a, b) => Number(a) - Number(b));
+  }, [getUniqueOptions, filterWeekNo, sixWeekWindow, shouldClampSixWeeks]);
   const uniqueShipmentModes = useMemo(() => Array.from(new Set([...getUniqueOptions('shipmentMode'), ...filterShipmentMode])).sort(), [getUniqueOptions, filterShipmentMode]);
   const uniqueDestinations = useMemo(() => Array.from(new Set([...getUniqueOptions('destination'), ...filterDestination])).sort(), [getUniqueOptions, filterDestination]);
   const uniquePackMethods = useMemo(() => Array.from(new Set([...getUniqueOptions('packMethod'), ...filterPackMethod])).sort(), [getUniqueOptions, filterPackMethod]);
@@ -1905,7 +2120,7 @@ export function Dashboard() {
     XLSX.writeFile(workbook, `Production_Data_${new Date().toISOString().split('T')[0]}.xlsx`);
   }, [filteredItems, remarks]);
 
-  if (!data) {
+  if (!data || data.length === 0) {
     return (
       <div className="min-h-screen bg-slate-50 text-slate-900 font-sans p-6 md:p-10 flex flex-col items-center justify-center">
         <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 shadow-sm p-10 text-center">
@@ -1984,7 +2199,7 @@ export function Dashboard() {
                 type="file" 
                 className="hidden" 
                 ref={fileInputRef} 
-                accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" 
+                accept=".xlsx,.xls,.xlsm,.xlsb,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" 
                 onChange={handleFileUpload} 
               />
             </>
@@ -2013,7 +2228,7 @@ export function Dashboard() {
         type="file" 
         className="hidden" 
         ref={fileInputRef} 
-        accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" 
+        accept=".xlsx,.xls,.xlsm,.xlsb,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" 
         onChange={handleFileUpload} 
       />
 
@@ -2214,6 +2429,19 @@ export function Dashboard() {
             </div>
             
             <div className="grid grid-cols-3 sm:flex gap-2 w-full sm:w-auto">
+              {hasRowsInSixWeekWindow && outsideSixWeekCount > 0 && (
+                <button
+                  onClick={() => setEnforceSixWeekWindow(prev => !prev)}
+                  className={`px-2 py-2 border rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                    !enforceSixWeekWindow
+                      ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                      : 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-700'
+                  }`}
+                  title={enforceSixWeekWindow ? 'Showing 6-week window only. Click to show all dates.' : 'Showing all uploaded dates. Click to filter to 6-week window.'}
+                >
+                  {enforceSixWeekWindow ? 'All Dates' : '6W Only'}
+                </button>
+              )}
               <button 
                 onClick={() => {
                   setSearchTerm(''); setFilterBuyer([]); setFilterWeekNo([]); setFilterStatus([]); setFilterShipmentMode([]); setFilterDestination([]); setFilterPackMethod([]); setFilterRemark([]); setFilterPED([]); setFilterProductionLine([]);
@@ -2289,7 +2517,7 @@ export function Dashboard() {
                       const isNewVpo = virtualRow.index > 0 && filteredItems[virtualRow.index - 1].vpoNo !== row.vpoNo;
                       return (
                         <tr 
-                          key={row.id}
+                          key={`${row.id}__${virtualRow.index}`}
                           className={cn(
                             "h-[44px] hover:bg-indigo-50/50 transition-colors bg-white",
                             isNewVpo ? "border-t-[3px] border-t-slate-800" : "border-t border-slate-200"
@@ -2363,7 +2591,7 @@ export function Dashboard() {
                   const isNewVpo = virtualRow.index > 0 && filteredItems[virtualRow.index - 1].vpoNo !== row.vpoNo;
                   return (
                     <div 
-                      key={row.id}
+                      key={`${row.id}__${virtualRow.index}`}
                       style={{ 
                         position: 'absolute',
                         top: 0,
