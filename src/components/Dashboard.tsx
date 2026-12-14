@@ -138,22 +138,31 @@ export interface ProductionOrder {
   statusText: string;
   deliveredQty: number;
   remark?: string;
+  finalOffer?: string;
   productionLine?: string;
 }
 
-function RemarkInput({
+function ProtectedAnnotationInput({
   initialValue,
   updatedAt,
   rowId,
-  onSave
+  onSave,
+  placeholder,
+  modalTitle,
+  modalSubtitle,
+  listId
 }: {
   initialValue: string;
   updatedAt: number | null;
   rowId: string;
   onSave: (id: string, text: string) => void;
+  placeholder: string;
+  modalTitle: string;
+  modalSubtitle: string;
+  listId: string;
 }) {
   const [value, setValue] = useState(initialValue);
-  // Auto-lock ONLY if there is an existing remark. If empty, keep it unlocked.
+  // Auto-lock ONLY if there is an existing value. If empty, keep it unlocked.
   const [isLocked, setIsLocked] = useState(initialValue.trim() !== "");
   const [showPrompt, setShowPrompt] = useState(false);
   const [passcode, setPasscode] = useState("");
@@ -252,8 +261,8 @@ function RemarkInput({
           }
         }}
         title={getTooltipInfo()}
-        placeholder={isLocked ? "" : "Add remark..."}
-        list="remark-suggestions"
+        placeholder={isLocked ? "" : placeholder}
+        list={listId}
         className={`w-full text-sm bg-transparent border-0 border-b px-1 py-1 transition-colors ${
           isLocked 
             ? 'border-transparent cursor-pointer hover:bg-slate-100/50 focus:ring-0 focus:outline-none' 
@@ -264,8 +273,8 @@ function RemarkInput({
       {showPrompt && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
           <div className="bg-white p-5 rounded-xl shadow-xl w-full max-w-xs border border-slate-200">
-            <h3 className="text-base font-bold text-slate-900 mb-1">Unlock Remark</h3>
-            <p className="text-xs text-slate-500 mb-4">Enter passcode to edit this remark.</p>
+            <h3 className="text-base font-bold text-slate-900 mb-1">{modalTitle}</h3>
+            <p className="text-xs text-slate-500 mb-4">{modalSubtitle}</p>
             <input 
               type="password" 
               autoFocus
@@ -300,6 +309,40 @@ function RemarkInput({
         </div>
       )}
     </>
+  );
+}
+
+function RemarkInput(props: {
+  initialValue: string;
+  updatedAt: number | null;
+  rowId: string;
+  onSave: (id: string, text: string) => void;
+}) {
+  return (
+    <ProtectedAnnotationInput
+      {...props}
+      placeholder="Add remark..."
+      modalTitle="Unlock Remark"
+      modalSubtitle="Enter passcode to edit this remark."
+      listId="remark-suggestions"
+    />
+  );
+}
+
+function FinalOfferInput(props: {
+  initialValue: string;
+  updatedAt: number | null;
+  rowId: string;
+  onSave: (id: string, text: string) => void;
+}) {
+  return (
+    <ProtectedAnnotationInput
+      {...props}
+      placeholder="Add final offer..."
+      modalTitle="Unlock Final Offer"
+      modalSubtitle="Enter passcode to edit this final offer."
+      listId="final-offer-suggestions"
+    />
   );
 }
 
@@ -377,6 +420,7 @@ const TABLE_COLUMN_WIDTHS = [
   '115px', // Cum CTN Qty
   '115px', // Status
   '220px', // Remark
+  '220px', // Final Offer
   '135px', // Production Lines
   '115px', // Delivered Qty
 ];
@@ -597,14 +641,17 @@ function getNum(row: any, searchKeys: string[]): number {
   return isNaN(parsed) ? 0 : parsed;
 }
 
-function getRowRemark(
-  item: ProductionOrder, 
-  remarksMap: Record<string, { text: string; updatedAt?: number | null }>,
-  normalizedMap?: Map<string, { text: string; updatedAt: number | null }>
+function getRowAnnotation(
+  item: ProductionOrder,
+  annotationsMap: Record<string, { text: string; updatedAt?: number | null }>,
+  normalizedMap?: Map<string, { text: string; updatedAt: number | null }>,
+  fallbackText?: string
 ): { text: string; updatedAt: number | null } {
-  if (!remarksMap || typeof remarksMap !== 'object') return { text: '', updatedAt: null };
+  if (!annotationsMap || typeof annotationsMap !== 'object') {
+    return fallbackText ? { text: fallbackText, updatedAt: null } : { text: '', updatedAt: null };
+  }
 
-  const formatRemark = (r: { text: string; updatedAt?: number | null } | undefined): { text: string; updatedAt: number | null } | null => {
+  const formatVal = (r: { text: string; updatedAt?: number | null } | undefined): { text: string; updatedAt: number | null } | null => {
     if (!r || !r.text || r.text.trim() === '') return null;
     return { text: r.text.trim(), updatedAt: r.updatedAt ?? null };
   };
@@ -612,22 +659,22 @@ function getRowRemark(
   const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
   // 1. Direct match on row.id
-  let res = formatRemark(remarksMap[item.id]);
+  let res = formatVal(annotationsMap[item.id]);
   if (res) return res;
 
   // 2. Direct match on row.legacyId
   if (item.legacyId) {
-    res = formatRemark(remarksMap[item.legacyId]);
+    res = formatVal(annotationsMap[item.legacyId]);
     if (res) return res;
   }
 
   // 3. Raw combined keys
   const rawStable = `${item.vpoNo}_${item.scheduleNo}_${item.styleNo}_${item.colorCode}_${item.destination}`;
-  res = formatRemark(remarksMap[rawStable]);
+  res = formatVal(annotationsMap[rawStable]);
   if (res) return res;
 
   const rawLegacy = `${item.vpoNo}_${item.scheduleNo}_${item.styleNo}_${item.colorCode}_${item.destination}_${item.planDelDate}`;
-  res = formatRemark(remarksMap[rawLegacy]);
+  res = formatVal(annotationsMap[rawLegacy]);
   if (res) return res;
 
   // 4. Normalized fuzzy search using pre-calculated Map if available
@@ -638,23 +685,38 @@ function getRowRemark(
     const found = normalizedMap.get(normStable) || normalizedMap.get(normLegacy);
     if (found) return found;
   } else {
-    // Fallback if Map not provided (slow)
     if (normStable || normLegacy) {
-      for (const [k, v] of Object.entries(remarksMap)) {
+      for (const [k, v] of Object.entries(annotationsMap)) {
         const normK = normalize(k);
         if (v?.text && (normK === normStable || normK === normLegacy)) {
-          const formatted = formatRemark(v);
+          const formatted = formatVal(v);
           if (formatted) return formatted;
         }
       }
     }
   }
 
-  if (item.remark) {
-    return { text: item.remark, updatedAt: null };
+  if (fallbackText) {
+    return { text: fallbackText, updatedAt: null };
   }
 
   return { text: '', updatedAt: null };
+}
+
+function getRowRemark(
+  item: ProductionOrder, 
+  remarksMap: Record<string, { text: string; updatedAt?: number | null }>,
+  normalizedMap?: Map<string, { text: string; updatedAt: number | null }>
+): { text: string; updatedAt: number | null } {
+  return getRowAnnotation(item, remarksMap, normalizedMap, item.remark);
+}
+
+function getRowFinalOffer(
+  item: ProductionOrder, 
+  finalOffersMap: Record<string, { text: string; updatedAt?: number | null }>,
+  normalizedMap?: Map<string, { text: string; updatedAt: number | null }>
+): { text: string; updatedAt: number | null } {
+  return getRowAnnotation(item, finalOffersMap, normalizedMap, item.finalOffer);
 }
 
 function getRowProductionLine(
@@ -705,7 +767,7 @@ async function compressOrdersToBase64(orders: ProductionOrder[]): Promise<string
       item.colorName || '', item.destination || '', item.packMethod || '', item.scheduleNo || '', item.planDelDate || '',
       item.ped || '', item.weekNo || '', Number(item.coQty) || 0, Number(item.cumSewInQty) || 0, Number(item.cumSewOutQty) || 0,
       Number(item.cumSewOutRejQty) || 0, Number(item.cumCTNQty) || 0, item.statusText || '', Number(item.deliveredQty) || 0,
-      item.productionLine || '', item.remark || ''
+      item.productionLine || '', item.remark || '', item.finalOffer || ''
     ]);
     const jsonBytes = new TextEncoder().encode(JSON.stringify(tuples));
     const stream = new Blob([jsonBytes]).stream().pipeThrough(new CompressionStream('gzip'));
@@ -769,6 +831,7 @@ async function decompressOrdersFromBase64(base64: string): Promise<ProductionOrd
       deliveredQty: Number(row[23]) || 0,
       productionLine: String(row[24] ?? ''),
       remark: String(row[25] ?? ''),
+      finalOffer: String(row[26] ?? ''),
     };
   });
 }
@@ -802,6 +865,13 @@ export function Dashboard() {
     } catch (e) {}
     return {};
   });
+  const [finalOffers, setFinalOffers] = useState<Record<string, { text: string, updatedAt: number | null }>>(() => {
+    try {
+      const val = localStorage.getItem('production_dashboard_final_offers');
+      if (val) return JSON.parse(val);
+    } catch (e) {}
+    return {};
+  });
   const [productionLines, setProductionLines] = useState<Record<string, { text: string, updatedAt: number | null }>>(() => {
     try {
       const val = localStorage.getItem('production_dashboard_production_lines');
@@ -830,6 +900,26 @@ export function Dashboard() {
     });
     return map;
   }, [remarks]);
+
+  // Pre-calculate normalized final offers map for fast fuzzy matching
+  const normalizedFinalOffersMap = useMemo(() => {
+    const map = new Map<string, { text: string; updatedAt: number | null }>();
+    const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+    
+    Object.entries(finalOffers).forEach(([id, data]) => {
+      const offerData = data as { text: string; updatedAt: number | null };
+      if (offerData.text && offerData.text.trim() !== '') {
+        const normKey = normalize(id);
+        if (normKey) {
+          const existing = map.get(normKey);
+          if (!existing || (offerData.updatedAt || 0) > (existing.updatedAt || 0)) {
+            map.set(normKey, { text: offerData.text.trim(), updatedAt: offerData.updatedAt || null });
+          }
+        }
+      }
+    });
+    return map;
+  }, [finalOffers]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -869,6 +959,7 @@ export function Dashboard() {
   const [filterDestination, setFilterDestination] = useState<string[]>([]);
   const [filterPackMethod, setFilterPackMethod] = useState<string[]>([]);
   const [filterRemark, setFilterRemark] = useState<string[]>([]);
+  const [filterFinalOffer, setFilterFinalOffer] = useState<string[]>([]);
   const [filterPED, setFilterPED] = useState<string[]>([]);
   const [filterProductionLine, setFilterProductionLine] = useState<string[]>([]);
   
@@ -1185,7 +1276,39 @@ export function Dashboard() {
       console.warn('Remarks sync error:', err);
     });
 
-    // C. Optimized Single-Doc Production Lines Sync (production_lines_v2/all)
+    // C. Optimized Single-Doc Final Offers Sync (final_offers_v2/all)
+    const unsubFinalOffers = onSnapshot(doc(db, 'final_offers_v2', 'all'), (snap) => {
+      if (snap.exists() && isMounted) {
+        const newOffers = snap.data() as Record<string, { text: string, updatedAt: number | null }>;
+        setFinalOffers(prev => {
+          const merged = { ...prev };
+          let changed = false;
+          Object.entries(newOffers).forEach(([id, item]) => {
+            if (item && typeof item === 'object') {
+              const prevUpdated = merged[id]?.updatedAt || 0;
+              const newUpdated = item.updatedAt || 0;
+              if (!merged[id] || newUpdated >= prevUpdated) {
+                if (merged[id]?.text !== item.text || merged[id]?.updatedAt !== item.updatedAt) {
+                  merged[id] = item;
+                  changed = true;
+                }
+              }
+            }
+          });
+          if (changed) {
+            try {
+              localStorage.setItem('production_dashboard_final_offers', JSON.stringify(merged));
+            } catch (e) {}
+            return merged;
+          }
+          return prev;
+        });
+      }
+    }, (err) => {
+      console.warn('Final offers sync error:', err);
+    });
+
+    // D. Optimized Single-Doc Production Lines Sync (production_lines_v2/all)
     const unsubProductionLines = onSnapshot(doc(db, 'production_lines_v2', 'all'), (snap) => {
       if (snap.exists() && isMounted) {
         const newLines = snap.data() as Record<string, { text: string, updatedAt: number | null }>;
@@ -1222,11 +1345,12 @@ export function Dashboard() {
       if (retryTimer) clearTimeout(retryTimer);
       unsubDashboard();
       unsubRemarks();
+      unsubFinalOffers();
       unsubProductionLines();
     };
   }, [applyDashboardSnapshot, loadLegacyTargetedFallback, listenerNonce]);
 
-  // 3. Multi-PC Real-Time Sync & Server Backup Integration (SSE + /api/remarks + /api/dashboard)
+  // 3. Multi-PC Real-Time Sync & Server Backup Integration (SSE + /api/remarks + /api/final-offers + /api/dashboard)
   useEffect(() => {
     let isMounted = true;
 
@@ -1239,6 +1363,22 @@ export function Dashboard() {
             const merged = { ...serverRemarks, ...prev };
             try {
               localStorage.setItem('production_dashboard_remarks', JSON.stringify(merged));
+            } catch (e) {}
+            return merged;
+          });
+        }
+      })
+      .catch(() => {});
+
+    fetch('/api/final-offers')
+      .then(res => safeJson(res))
+      .then((serverOffers: Record<string, { text: string; updatedAt: number | null }> | null) => {
+        if (!isMounted || !serverOffers || typeof serverOffers !== 'object') return;
+        if (Object.keys(serverOffers).length > 0) {
+          setFinalOffers(prev => {
+            const merged = { ...serverOffers, ...prev };
+            try {
+              localStorage.setItem('production_dashboard_final_offers', JSON.stringify(merged));
             } catch (e) {}
             return merged;
           });
@@ -1283,6 +1423,9 @@ export function Dashboard() {
             if (payload.remarks && typeof payload.remarks === 'object') {
               setRemarks(prev => ({ ...payload.remarks, ...prev }));
             }
+            if (payload.finalOffers && typeof payload.finalOffers === 'object') {
+              setFinalOffers(prev => ({ ...payload.finalOffers, ...prev }));
+            }
             if (payload.productionLines && typeof payload.productionLines === 'object') {
               setProductionLines(prev => ({ ...payload.productionLines, ...prev }));
             }
@@ -1302,6 +1445,22 @@ export function Dashboard() {
               const merged = { ...prev, ...payload.remarks };
               try {
                 localStorage.setItem('production_dashboard_remarks', JSON.stringify(merged));
+              } catch (e) {}
+              return merged;
+            });
+          } else if (payload.type === 'final_offer' && payload.id) {
+            setFinalOffers(prev => {
+              const next = { ...prev, [payload.id]: { text: payload.text, updatedAt: payload.updatedAt } };
+              try {
+                localStorage.setItem('production_dashboard_final_offers', JSON.stringify(next));
+              } catch (e) {}
+              return next;
+            });
+          } else if (payload.type === 'final_offers_batch' && payload.finalOffers) {
+            setFinalOffers(prev => {
+              const merged = { ...prev, ...payload.finalOffers };
+              try {
+                localStorage.setItem('production_dashboard_final_offers', JSON.stringify(merged));
               } catch (e) {}
               return merged;
             });
@@ -1354,6 +1513,32 @@ export function Dashboard() {
     }
 
     fetch('/api/remarks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, text, updatedAt: updated })
+    }).catch(() => {});
+  };
+
+  const handleFinalOfferChange = async (id: string, text: string) => {
+    const updated = Date.now();
+    const offerData = { text, updatedAt: updated };
+    
+    setFinalOffers(prev => {
+      const next = { ...prev, [id]: offerData };
+      try {
+        localStorage.setItem('production_dashboard_final_offers', JSON.stringify(next));
+      } catch (e) {}
+      return next;
+    });
+
+    try {
+      const finalOffersRef = doc(db, 'final_offers_v2', 'all');
+      await setDoc(finalOffersRef, { [id]: offerData }, { merge: true });
+    } catch (err) {
+      console.warn('Firestore final offer save notice:', err);
+    }
+
+    fetch('/api/final-offers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, text, updatedAt: updated })
@@ -1419,6 +1604,7 @@ export function Dashboard() {
       deliveredQty: Number.isFinite(Number(item.deliveredQty)) ? Number(item.deliveredQty) : 0,
       productionLine: String(item.productionLine || ''),
       remark: String(item.remark || ''),
+      finalOffer: String(item.finalOffer || ''),
     }));
 
     const now = Date.now();
@@ -1601,6 +1787,7 @@ export function Dashboard() {
           }
 
           const excelExtractedRemarks: Record<string, { text: string; updatedAt: number }> = {};
+          const excelExtractedFinalOffers: Record<string, { text: string; updatedAt: number }> = {};
           const excelExtractedProdLines: Record<string, { text: string; updatedAt: number }> = {};
 
           const parsedData: ProductionOrder[] = targetRows.map((row: any, index: number) => {
@@ -1668,6 +1855,14 @@ export function Dashboard() {
               }
             }
 
+            const rowFinalOffer = String(getVal(row, ['Final Offer', 'Final offer', 'FINAL OFFER', 'final offer', 'Final Offering']) || '').trim();
+            if (rowFinalOffer) {
+              excelExtractedFinalOffers[finalId] = { text: rowFinalOffer, updatedAt: Date.now() };
+              if (legacyIdStr) {
+                excelExtractedFinalOffers[legacyIdStr] = { text: rowFinalOffer, updatedAt: Date.now() };
+              }
+            }
+
             const rowProdLine = String(getVal(row, ['Production Line', 'Production Lines', 'Prod Line', 'Prod. Line', 'Line No', 'Line']) || '').trim();
             if (rowProdLine) {
               excelExtractedProdLines[finalId] = { text: rowProdLine, updatedAt: Date.now() };
@@ -1719,7 +1914,8 @@ export function Dashboard() {
               statusText: statusText,
               deliveredQty: deliveredQty,
               productionLine: rowProdLine,
-              remark: rowRemark
+              remark: rowRemark,
+              finalOffer: rowFinalOffer
             };
           }).filter(item => item.buyer || item.styleNo || item.vpoNo || item.scheduleNo || item.coQty > 0);
 
@@ -1748,6 +1944,26 @@ export function Dashboard() {
               }
             };
             syncExtracted();
+          }
+
+          if (Object.keys(excelExtractedFinalOffers).length > 0) {
+            setFinalOffers(prev => {
+              const merged = { ...excelExtractedFinalOffers, ...prev };
+              try {
+                localStorage.setItem('production_dashboard_final_offers', JSON.stringify(merged));
+              } catch (e) {}
+              return merged;
+            });
+
+            const syncExtractedOffers = async () => {
+              try {
+                const offersRef = doc(db, 'final_offers_v2', 'all');
+                await setDoc(offersRef, excelExtractedFinalOffers, { merge: true });
+              } catch (err) {
+                console.warn("Batch final offer sync failed", err);
+              }
+            };
+            syncExtractedOffers();
           }
 
           if (Object.keys(excelExtractedProdLines).length > 0) {
@@ -1787,6 +2003,7 @@ export function Dashboard() {
           setFilterDestination([]);
           setFilterPackMethod([]);
           setFilterRemark([]);
+          setFilterFinalOffer([]);
           setFilterPED([]);
           setFilterProductionLine([]);
 
@@ -1902,11 +2119,12 @@ export function Dashboard() {
       }
 
       const itemRemarkText = getRowRemark(item, remarks, normalizedRemarksMap).text.trim();
+      const itemFinalOfferText = getRowFinalOffer(item, finalOffers, normalizedFinalOffersMap).text.trim();
       const itemProdLineText = getRowProductionLine(item, productionLines).text.trim();
       const matchesSearch = searchTerm === '' || 
         Object.values(item).some(val => 
           String(val).toLowerCase().includes(searchTerm.toLowerCase())
-        ) || itemRemarkText.toLowerCase().includes(searchTerm.toLowerCase()) || itemProdLineText.toLowerCase().includes(searchTerm.toLowerCase());
+        ) || itemRemarkText.toLowerCase().includes(searchTerm.toLowerCase()) || itemFinalOfferText.toLowerCase().includes(searchTerm.toLowerCase()) || itemProdLineText.toLowerCase().includes(searchTerm.toLowerCase());
       
       const matchesBuyer = filterBuyer.length === 0 || filterBuyer.includes(String(item.buyer));
       const matchesWeek = filterWeekNo.length === 0 || filterWeekNo.includes(String(item.weekNo));
@@ -1926,20 +2144,23 @@ export function Dashboard() {
       const normalizedItemRemark = itemRemarkText.toUpperCase();
       const matchesRemark = filterRemark.length === 0 || filterRemark.some(r => r === normalizedItemRemark || (r === '(Empty)' && normalizedItemRemark === ''));
 
+      const normalizedItemFinalOffer = itemFinalOfferText.toUpperCase();
+      const matchesFinalOffer = filterFinalOffer.length === 0 || filterFinalOffer.some(fo => fo === normalizedItemFinalOffer || (fo === '(Empty)' && normalizedItemFinalOffer === ''));
+
       const pedVal = (item.ped && item.ped.trim()) ? item.ped.trim() : '(Empty)';
       const matchesPED = filterPED.length === 0 || filterPED.includes(pedVal);
 
       const normalizedItemProdLine = itemProdLineText.toUpperCase();
       const matchesProductionLine = filterProductionLine.length === 0 || filterProductionLine.some(pl => pl === normalizedItemProdLine || (pl === '(Empty)' && normalizedItemProdLine === ''));
 
-      return matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesPED && matchesProductionLine;
+      return matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesFinalOffer && matchesPED && matchesProductionLine;
     });
-  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, filterProductionLine, remarks, productionLines, sixWeekWindow, shouldClampSixWeeks]);
+  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterFinalOffer, filterPED, filterProductionLine, remarks, finalOffers, productionLines, normalizedRemarksMap, normalizedFinalOffersMap, sixWeekWindow, shouldClampSixWeeks]);
 
   const rowVirtualizer = useVirtualizer({
     count: filteredItems.length,
     getScrollElement: () => tableContainerRef.current,
-    estimateSize: () => isMobile ? 220 : 44,
+    estimateSize: () => isMobile ? 256 : 44,
     overscan: isMobile ? 5 : 15,
   });
 
@@ -1956,6 +2177,14 @@ export function Dashboard() {
     return Array.from(suggestions).sort();
   }, [remarks]);
 
+  const uniqueFinalOffersList = useMemo(() => {
+    const suggestions = new Set<string>();
+    Object.values(finalOffers).forEach((fo: { text: string; updatedAt: number | null }) => {
+      if (fo?.text && fo.text.trim()) suggestions.add(fo.text.trim().toUpperCase());
+    });
+    return Array.from(suggestions).sort();
+  }, [finalOffers]);
+
   const uniqueProductionLinesList = useMemo(() => {
     const suggestions = new Set<string>();
     Object.values(productionLines).forEach((l: { text: string; updatedAt: number | null }) => {
@@ -1965,7 +2194,7 @@ export function Dashboard() {
   }, [productionLines]);
 
   // Helper to get unique options based on current filters (excluding the filter itself)
-  const getUniqueOptions = useCallback((field: keyof ProductionOrder | 'remark' | 'ped' | 'productionLine') => {
+  const getUniqueOptions = useCallback((field: keyof ProductionOrder | 'remark' | 'finalOffer' | 'ped' | 'productionLine') => {
     if (!data) return [];
     const options = new Set<string>();
     
@@ -1978,11 +2207,12 @@ export function Dashboard() {
       }
 
       const itemRemarkText = getRowRemark(item, remarks, normalizedRemarksMap).text.trim();
+      const itemFinalOfferText = getRowFinalOffer(item, finalOffers, normalizedFinalOffersMap).text.trim();
       const itemProdLineText = getRowProductionLine(item, productionLines).text.trim();
       const matchesSearch = searchTerm === '' || 
         Object.values(item).some(val => 
           String(val).toLowerCase().includes(searchTerm.toLowerCase())
-        ) || itemRemarkText.toLowerCase().includes(searchTerm.toLowerCase()) || itemProdLineText.toLowerCase().includes(searchTerm.toLowerCase());
+        ) || itemRemarkText.toLowerCase().includes(searchTerm.toLowerCase()) || itemFinalOfferText.toLowerCase().includes(searchTerm.toLowerCase()) || itemProdLineText.toLowerCase().includes(searchTerm.toLowerCase());
       
       const matchesBuyer = field === 'buyer' || filterBuyer.length === 0 || filterBuyer.includes(String(item.buyer));
       const matchesWeek = field === 'weekNo' || filterWeekNo.length === 0 || filterWeekNo.includes(String(item.weekNo));
@@ -2001,15 +2231,20 @@ export function Dashboard() {
       const normalizedItemRemark = itemRemarkText.toUpperCase();
       const matchesRemark = field === 'remark' || filterRemark.length === 0 || filterRemark.some(r => r === normalizedItemRemark || (r === '(Empty)' && normalizedItemRemark === ''));
 
+      const normalizedItemFinalOffer = itemFinalOfferText.toUpperCase();
+      const matchesFinalOffer = field === 'finalOffer' || filterFinalOffer.length === 0 || filterFinalOffer.some(fo => fo === normalizedItemFinalOffer || (fo === '(Empty)' && normalizedItemFinalOffer === ''));
+
       const pedVal = (item.ped && item.ped.trim()) ? item.ped.trim() : '(Empty)';
       const matchesPED = field === 'ped' || filterPED.length === 0 || filterPED.includes(pedVal);
 
       const normalizedItemProdLine = itemProdLineText.toUpperCase();
       const matchesProductionLine = field === 'productionLine' || filterProductionLine.length === 0 || filterProductionLine.some(pl => pl === normalizedItemProdLine || (pl === '(Empty)' && normalizedItemProdLine === ''));
 
-      if (matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesPED && matchesProductionLine) {
+      if (matchesSearch && matchesBuyer && matchesWeek && matchesStatus && matchesShipmentMode && matchesDestination && matchesPackMethod && matchesRemark && matchesFinalOffer && matchesPED && matchesProductionLine) {
         if (field === 'remark') {
           options.add(normalizedItemRemark === '' ? '(Empty)' : normalizedItemRemark);
+        } else if (field === 'finalOffer') {
+          options.add(normalizedItemFinalOffer === '' ? '(Empty)' : normalizedItemFinalOffer);
         } else if (field === 'ped') {
           options.add(pedVal);
         } else if (field === 'productionLine') {
@@ -2021,7 +2256,7 @@ export function Dashboard() {
     });
     
     return Array.from(options).filter(Boolean);
-  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterPED, filterProductionLine, remarks, productionLines, shouldClampSixWeeks, sixWeekWindow]);
+  }, [data, searchTerm, filterBuyer, filterWeekNo, filterStatus, filterShipmentMode, filterDestination, filterPackMethod, filterRemark, filterFinalOffer, filterPED, filterProductionLine, remarks, finalOffers, productionLines, normalizedRemarksMap, normalizedFinalOffersMap, shouldClampSixWeeks, sixWeekWindow]);
 
   // Unique values for dropdowns (clamped to 6-week window when active)
   const uniqueBuyers = useMemo(() => Array.from(new Set([...getUniqueOptions('buyer'), ...filterBuyer])).sort(), [getUniqueOptions, filterBuyer]);
@@ -2034,6 +2269,7 @@ export function Dashboard() {
   const uniqueDestinations = useMemo(() => Array.from(new Set([...getUniqueOptions('destination'), ...filterDestination])).sort(), [getUniqueOptions, filterDestination]);
   const uniquePackMethods = useMemo(() => Array.from(new Set([...getUniqueOptions('packMethod'), ...filterPackMethod])).sort(), [getUniqueOptions, filterPackMethod]);
   const uniqueRemarks = useMemo(() => Array.from(new Set([...getUniqueOptions('remark'), ...filterRemark])).sort(), [getUniqueOptions, filterRemark]);
+  const uniqueFinalOffers = useMemo(() => Array.from(new Set([...getUniqueOptions('finalOffer'), ...filterFinalOffer])).sort(), [getUniqueOptions, filterFinalOffer]);
   const uniquePEDs = useMemo(() => Array.from(new Set([...getUniqueOptions('ped'), ...filterPED])).sort(), [getUniqueOptions, filterPED]);
   const uniqueProductionLines = useMemo(() => Array.from(new Set([...getUniqueOptions('productionLine'), ...filterProductionLine])).sort(), [getUniqueOptions, filterProductionLine]);
 
@@ -2101,6 +2337,7 @@ export function Dashboard() {
       'Cum CTN Qty': Number(item.cumCTNQty) || 0,
       'Status': item.statusText,
       'Remark': getRowRemark(item, remarks, normalizedRemarksMap).text,
+      'Final Offer': getRowFinalOffer(item, finalOffers, normalizedFinalOffersMap).text,
       'Production Lines': getRowProductionLine(item, productionLines).text,
       'Delivered Qty': Number(item.deliveredQty) || 0
     }));
@@ -2113,12 +2350,12 @@ export function Dashboard() {
       { wch: 15 }, { wch: 15 }, { wch: 10 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, 
       { wch: 15 }, { wch: 12 }, { wch: 20 }, { wch: 15 }, { wch: 15 }, 
       { wch: 15 }, { wch: 10 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, 
-      { wch: 15 }, { wch: 30 }, { wch: 20 }, { wch: 15 }
+      { wch: 15 }, { wch: 30 }, { wch: 25 }, { wch: 20 }, { wch: 15 }
     ];
     worksheet['!cols'] = colWidths;
 
     XLSX.writeFile(workbook, `Production_Data_${new Date().toISOString().split('T')[0]}.xlsx`);
-  }, [filteredItems, remarks]);
+  }, [filteredItems, remarks, finalOffers, productionLines, normalizedRemarksMap, normalizedFinalOffersMap]);
 
   if (!data || data.length === 0) {
     return (
@@ -2214,6 +2451,12 @@ export function Dashboard() {
       <datalist id="remark-suggestions">
         {uniqueRemarksList.map((remark, idx) => (
           <option key={idx} value={remark} />
+        ))}
+      </datalist>
+
+      <datalist id="final-offer-suggestions">
+        {uniqueFinalOffersList.map((offer, idx) => (
+          <option key={idx} value={offer} />
         ))}
       </datalist>
 
@@ -2414,6 +2657,13 @@ export function Dashboard() {
               />
 
               <MultiSelectDropdown 
+                label="Final Offers"
+                options={uniqueFinalOffers}
+                selectedValues={filterFinalOffer}
+                onChange={setFilterFinalOffer}
+              />
+
+              <MultiSelectDropdown 
                 label="PED Dates"
                 options={uniquePEDs}
                 selectedValues={filterPED}
@@ -2444,7 +2694,7 @@ export function Dashboard() {
               )}
               <button 
                 onClick={() => {
-                  setSearchTerm(''); setFilterBuyer([]); setFilterWeekNo([]); setFilterStatus([]); setFilterShipmentMode([]); setFilterDestination([]); setFilterPackMethod([]); setFilterRemark([]); setFilterPED([]); setFilterProductionLine([]);
+                  setSearchTerm(''); setFilterBuyer([]); setFilterWeekNo([]); setFilterStatus([]); setFilterShipmentMode([]); setFilterDestination([]); setFilterPackMethod([]); setFilterRemark([]); setFilterFinalOffer([]); setFilterPED([]); setFilterProductionLine([]);
                 }}
                 className="px-2 py-2 bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 rounded-lg text-xs font-medium transition-colors whitespace-nowrap"
               >
@@ -2475,7 +2725,7 @@ export function Dashboard() {
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
           <div ref={tableContainerRef} className="overflow-auto max-h-[75vh]">
             {!isMobile ? (
-              <table className="w-full min-w-[2290px] table-fixed text-sm text-left border-collapse relative">
+              <table className="w-full min-w-[2510px] table-fixed text-sm text-left border-collapse relative">
                 <colgroup>
                   {TABLE_COLUMN_WIDTHS.map((width, idx) => (
                     <col key={idx} style={{ width }} />
@@ -2501,6 +2751,7 @@ export function Dashboard() {
                     <th className="px-3 py-3 border border-slate-200 whitespace-nowrap text-right bg-slate-50 truncate">Cum CTN Qty</th>
                     <th className="px-3 py-3 border border-slate-200 whitespace-nowrap text-center truncate">Status</th>
                     <th className="px-3 py-3 border border-slate-200 whitespace-nowrap truncate">Remark</th>
+                    <th className="px-3 py-3 border border-slate-200 whitespace-nowrap truncate">Final Offer</th>
                     <th className="px-3 py-3 border border-slate-200 whitespace-nowrap truncate">Production Lines</th>
                     <th className="px-3 py-3 border border-slate-200 whitespace-nowrap text-right truncate">Delivered Qty</th>
                   </tr>
@@ -2508,7 +2759,7 @@ export function Dashboard() {
                 <tbody>
                   {paddingTop > 0 && (
                     <tr className="border-0 p-0 m-0">
-                      <td colSpan={20} style={{ height: `${paddingTop}px`, padding: 0, border: 0, margin: 0, lineHeight: 0 }} />
+                      <td colSpan={21} style={{ height: `${paddingTop}px`, padding: 0, border: 0, margin: 0, lineHeight: 0 }} />
                     </tr>
                   )}
                   {virtualRows.length > 0 ? (
@@ -2560,6 +2811,14 @@ export function Dashboard() {
                             />
                           </td>
                           <td className="px-3 py-2 border-r border-b border-slate-200 whitespace-nowrap truncate">
+                            <FinalOfferInput 
+                              initialValue={getRowFinalOffer(row, finalOffers, normalizedFinalOffersMap).text}
+                              updatedAt={getRowFinalOffer(row, finalOffers, normalizedFinalOffersMap).updatedAt}
+                              rowId={row.id}
+                              onSave={handleFinalOfferChange}
+                            />
+                          </td>
+                          <td className="px-3 py-2 border-r border-b border-slate-200 whitespace-nowrap truncate">
                             <ProductionLineInput 
                               initialValue={getRowProductionLine(row, productionLines).text}
                               rowId={row.id}
@@ -2572,14 +2831,14 @@ export function Dashboard() {
                     })
                   ) : (
                     <tr>
-                      <td colSpan={20} className="px-6 py-12 text-center text-slate-500 bg-slate-50">
+                      <td colSpan={21} className="px-6 py-12 text-center text-slate-500 bg-slate-50">
                         No orders found matching the current filters.
                       </td>
                     </tr>
                   )}
                   {paddingBottom > 0 && (
                     <tr className="border-0 p-0 m-0">
-                      <td colSpan={20} style={{ height: `${paddingBottom}px`, padding: 0, border: 0, margin: 0, lineHeight: 0 }} />
+                      <td colSpan={21} style={{ height: `${paddingBottom}px`, padding: 0, border: 0, margin: 0, lineHeight: 0 }} />
                     </tr>
                   )}
                 </tbody>
@@ -2659,6 +2918,12 @@ export function Dashboard() {
                             rowId={row.id}
                             onSave={handleRemarkChange}
                           />
+                          <FinalOfferInput 
+                            initialValue={getRowFinalOffer(row, finalOffers, normalizedFinalOffersMap).text}
+                            updatedAt={getRowFinalOffer(row, finalOffers, normalizedFinalOffersMap).updatedAt}
+                            rowId={row.id}
+                            onSave={handleFinalOfferChange}
+                          />
                           <ProductionLineInput 
                             initialValue={getRowProductionLine(row, productionLines).text}
                             rowId={row.id}
@@ -2692,6 +2957,7 @@ export function Dashboard() {
         onClose={() => setShowPrintModal(false)}
         data={filteredItems.length > 0 ? filteredItems : (data || [])}
         remarks={remarks}
+        finalOffers={finalOffers}
         productionLines={productionLines}
         activeFilters={{
           search: searchTerm,
@@ -2702,6 +2968,7 @@ export function Dashboard() {
           destinations: filterDestination,
           packMethods: filterPackMethod,
           remarksFilter: filterRemark,
+          finalOffersFilter: filterFinalOffer,
           peds: filterPED,
           productionLinesFilter: filterProductionLine
         }}
@@ -2722,7 +2989,7 @@ export function Dashboard() {
         <div className="flex items-center gap-2 flex-wrap justify-center font-medium">
           <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 animate-pulse"></span>
-            {Object.keys(remarks).length} Active Remarks Synced
+            {Object.keys(remarks).length} Remarks &bull; {Object.keys(finalOffers).length} Final Offers Synced
           </span>
           <span className="text-slate-300">•</span>
           <span>Window: {sixWeekWindow.start.toLocaleDateString()} - {sixWeekWindow.end.toLocaleDateString()}</span>
@@ -2738,7 +3005,7 @@ export function Dashboard() {
           disabled={isRecovering}
           onClick={async () => {
             setIsRecovering(true);
-            setRecoveryMessage("Restoring remarks and orders from server database...");
+            setRecoveryMessage("Restoring remarks, final offers, and orders from server database...");
             try {
               sessionStorage.removeItem('migration_done');
               
@@ -2746,8 +3013,9 @@ export function Dashboard() {
               const remarksRes = await fetch('/api/remarks');
               const serverRemarks = await safeJson(remarksRes);
               
+              let restoredCount = 0;
               if (serverRemarks && typeof serverRemarks === 'object') {
-                const count = Object.keys(serverRemarks).length;
+                restoredCount = Object.keys(serverRemarks).length;
                 setRemarks(prev => {
                   const merged = { ...serverRemarks, ...prev };
                   try {
@@ -2759,8 +3027,23 @@ export function Dashboard() {
                 // 2. Sync to Firestore remarks_v2/all
                 const remarksRef = doc(db, 'remarks_v2', 'all');
                 await setDoc(remarksRef, serverRemarks, { merge: true });
-                setRecoveryMessage(`Sync Complete! Successfully restored ${count} remarks across active weeks.`);
               }
+
+              // 2b. Fetch final offers from server backup
+              const offersRes = await fetch('/api/final-offers');
+              const serverOffers = await safeJson(offersRes);
+              if (serverOffers && typeof serverOffers === 'object' && Object.keys(serverOffers).length > 0) {
+                setFinalOffers(prev => {
+                  const merged = { ...serverOffers, ...prev };
+                  try {
+                    localStorage.setItem('production_dashboard_final_offers', JSON.stringify(merged));
+                  } catch (e) {}
+                  return merged;
+                });
+                await setDoc(doc(db, 'final_offers_v2', 'all'), serverOffers, { merge: true });
+              }
+
+              setRecoveryMessage(`Sync Complete! Successfully restored ${restoredCount} remarks across active weeks.`);
 
               // 3. Fetch dashboard if needed
               const dashRes = await fetch('/api/dashboard');

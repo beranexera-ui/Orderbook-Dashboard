@@ -7,6 +7,7 @@ interface PrintOrientationModalProps {
   onClose: () => void;
   data: ProductionOrder[];
   remarks: Record<string, { text: string; updatedAt: number | null }>;
+  finalOffers?: Record<string, { text: string; updatedAt: number | null }>;
   productionLines?: Record<string, { text: string; updatedAt: number | null }>;
   activeFilters?: {
     search?: string;
@@ -17,6 +18,7 @@ interface PrintOrientationModalProps {
     destinations?: string[];
     packMethods?: string[];
     remarksFilter?: string[];
+    finalOffersFilter?: string[];
     peds?: string[];
     productionLinesFilter?: string[];
   };
@@ -27,6 +29,7 @@ export function PrintOrientationModal({
   onClose,
   data,
   remarks,
+  finalOffers = {},
   productionLines = {},
   activeFilters
 }: PrintOrientationModalProps) {
@@ -68,6 +71,7 @@ export function PrintOrientationModal({
     if (activeFilters.destinations && activeFilters.destinations.length > 0) list.push(`Destination: ${activeFilters.destinations.join(', ')}`);
     if (activeFilters.packMethods && activeFilters.packMethods.length > 0) list.push(`Pack Method: ${activeFilters.packMethods.join(', ')}`);
     if (activeFilters.remarksFilter && activeFilters.remarksFilter.length > 0) list.push(`Remark: ${activeFilters.remarksFilter.join(', ')}`);
+    if (activeFilters.finalOffersFilter && activeFilters.finalOffersFilter.length > 0) list.push(`Final Offer: ${activeFilters.finalOffersFilter.join(', ')}`);
     if (activeFilters.peds && activeFilters.peds.length > 0) list.push(`PED: ${activeFilters.peds.join(', ')}`);
     if (activeFilters.productionLinesFilter && activeFilters.productionLinesFilter.length > 0) list.push(`Prod. Line: ${activeFilters.productionLinesFilter.join(', ')}`);
     return list;
@@ -144,7 +148,8 @@ export function PrintOrientationModal({
         const colorDisplay = item.colorCode && item.colorName
           ? `${item.colorCode}-${item.colorName}`
           : (item.colorCode || item.colorName || '-');
-        const remark = remarks[item.id]?.text || remarks[item.legacyId || '']?.text || '';
+        const remark = remarks[item.id]?.text || remarks[item.legacyId || '']?.text || item.remark || '';
+        const finalOffer = finalOffers?.[item.id]?.text || finalOffers?.[item.legacyId || '']?.text || item.finalOffer || '';
         const prodLine = productionLines?.[item.id]?.text || productionLines?.[item.legacyId || '']?.text || '';
 
         return `
@@ -160,6 +165,7 @@ export function PrintOrientationModal({
             <td style="font-weight: 800; text-align: center; white-space: nowrap;">${item.scheduleNo || '-'}</td>
             <td style="text-align: center; white-space: nowrap;">${item.shipmentMode || '-'}</td>
             <td style="text-align: left; word-break: break-word;">${remark}</td>
+            <td style="text-align: left; word-break: break-word;">${finalOffer}</td>
             <td style="text-align: center; white-space: nowrap; font-weight: 600;">${prodLine}</td>
           </tr>
         `;
@@ -170,7 +176,7 @@ export function PrintOrientationModal({
           <!-- Subtle separator space between different VPOs -->
           ${gIdx > 0 ? `
           <tr class="vpo-spacer-row">
-            <td colspan="12"></td>
+            <td colspan="13"></td>
           </tr>
           ` : ''}
 
@@ -460,6 +466,7 @@ export function PrintOrientationModal({
         <th style="text-align: center; white-space: nowrap;">Schedule</th>
         <th style="text-align: center; white-space: nowrap;">Mode</th>
         <th style="text-align: center; white-space: nowrap;">Remarks</th>
+        <th style="text-align: center; white-space: nowrap;">Final Offer</th>
         <th style="text-align: center; white-space: nowrap;">Production Lines</th>
       </tr>
     </thead>
@@ -472,7 +479,7 @@ export function PrintOrientationModal({
         <td style="text-align: center; font-weight: 900; white-space: nowrap;">
           ${totals.totalCO.toLocaleString()}
         </td>
-        <td colspan="8" style="text-align: left; font-size: 8.5pt; color: #333;">
+        <td colspan="9" style="text-align: left; font-size: 8.5pt; color: #333;">
           (${totals.count} Lines &bull; ${totals.vpoCount} VPOs &bull; ${totals.buyersCount} Buyers)
         </td>
       </tr>

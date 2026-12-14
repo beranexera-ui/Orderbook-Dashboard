@@ -56,6 +56,10 @@
       "schema": "AnnotationMap",
       "description": "Consolidated remarks map keyed by order ID"
     },
+    "final_offers_v2/all": {
+      "schema": "AnnotationMap",
+      "description": "Consolidated final offers map keyed by order ID"
+    },
     "production_lines_v2/all": {
       "schema": "AnnotationMap",
       "description": "Consolidated production lines map keyed by order ID"

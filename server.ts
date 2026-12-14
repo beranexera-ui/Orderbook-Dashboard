@@ -19,6 +19,7 @@ if (!fs.existsSync(DATA_DIR)) {
 
 const DASHBOARD_FILE = path.join(DATA_DIR, 'dashboard.json');
 const REMARKS_FILE = path.join(DATA_DIR, 'remarks.json');
+const FINAL_OFFERS_FILE = path.join(DATA_DIR, 'final_offers.json');
 const PROD_LINES_FILE = path.join(DATA_DIR, 'production_lines.json');
 
 // In-memory caches for maximum speed across all connected PCs
@@ -29,6 +30,7 @@ let cachedDashboard: { data: any[] | null; lastUpdated: number | null; uploadId:
 };
 
 let cachedRemarks: Record<string, { text: string; updatedAt: number | null }> = {};
+let cachedFinalOffers: Record<string, { text: string; updatedAt: number | null }> = {};
 let cachedProductionLines: Record<string, { text: string; updatedAt: number | null }> = {};
 
 // Active SSE client connections for instant multi-PC real-time sync
@@ -73,6 +75,15 @@ try {
   console.error('Error reading production lines file:', e);
 }
 
+try {
+  if (fs.existsSync(FINAL_OFFERS_FILE)) {
+    const raw = fs.readFileSync(FINAL_OFFERS_FILE, 'utf-8');
+    cachedFinalOffers = JSON.parse(raw);
+  }
+} catch (e) {
+  console.error('Error reading final offers file:', e);
+}
+
 // Real-time Server-Sent Events endpoint
 app.get('/api/realtime', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -88,6 +99,7 @@ app.get('/api/realtime', (req, res) => {
     type: 'init', 
     dashboard: cachedDashboard, 
     remarks: cachedRemarks,
+    finalOffers: cachedFinalOffers,
     productionLines: cachedProductionLines 
   })}\n\n`);
 
@@ -162,6 +174,43 @@ app.post('/api/remarks/batch', (req, res) => {
     res.json({ success: true });
   } catch (err: any) {
     console.error('Error saving batch remarks:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/final-offers', (req, res) => {
+  res.json(cachedFinalOffers);
+});
+
+app.post('/api/final-offers', (req, res) => {
+  try {
+    const { id, text, updatedAt } = req.body;
+    if (id) {
+      cachedFinalOffers[id] = {
+        text: text || '',
+        updatedAt: updatedAt || Date.now(),
+      };
+      fs.writeFileSync(FINAL_OFFERS_FILE, JSON.stringify(cachedFinalOffers));
+      broadcast({ type: 'final_offer', id, text: text || '', updatedAt: cachedFinalOffers[id].updatedAt });
+    }
+    res.json({ success: true, id });
+  } catch (err: any) {
+    console.error('Error saving final offer:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/final-offers/batch', (req, res) => {
+  try {
+    const { finalOffers } = req.body;
+    if (finalOffers && typeof finalOffers === 'object') {
+      Object.assign(cachedFinalOffers, finalOffers);
+      fs.writeFileSync(FINAL_OFFERS_FILE, JSON.stringify(cachedFinalOffers));
+      broadcast({ type: 'final_offers_batch', finalOffers: cachedFinalOffers });
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    console.error('Error saving batch final offers:', err);
     res.status(500).json({ error: err.message });
   }
 });
